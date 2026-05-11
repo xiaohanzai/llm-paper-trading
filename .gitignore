@@ -1,0 +1,23 @@
+# Secrets and local data
+.env
+.env.swp
+data/
+*.db
+*.db-journal
+
+# External skill sources (clone target for install_skills.sh)
+vendor/
+
+# Python
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environment
+.venv
+
+# OS
+.DS_Store
