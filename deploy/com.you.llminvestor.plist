@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Load:    launchctl load  deploy/com.you.llminvestor.plist
+  Unload:  launchctl unload deploy/com.you.llminvestor.plist
+  Status:  launchctl list | grep llminvestor
+
+  Run the daemon by hand (python -m agent.daemon) and confirm a clean tick
+  before loading this plist. caffeinate -i prevents idle sleep; the Mac can
+  still display-sleep. Clamshell mode or Amphetamine handle the rest.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.you.llminvestor</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/caffeinate</string>
+        <string>-i</string>
+        <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading/.venv/bin/python</string>
+        <string>-m</string>
+        <string>agent.daemon</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>IBKR_CLIENT_ID</key>
+        <string>11</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading/data/daemon.stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading/data/daemon.stderr.log</string>
+</dict>
+</plist>

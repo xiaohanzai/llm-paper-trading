@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as dt
 import os
 import sqlite3
+import threading
 from pathlib import Path
 
 import yfinance as yf
@@ -37,6 +38,12 @@ _READONLY = os.environ.get("IBKR_READONLY", "1") not in ("0", "false", "False", 
 _FILL_TIMEOUT = float(os.environ.get("IBKR_FILL_TIMEOUT", "30"))
 
 _ib = IB()
+# LangGraph dispatches tool calls in parallel; without this lock two threads
+# can both see _ib.isConnected()==False and both call connect(), at which
+# point IB rejects the second with "clientId already in use" and tears down
+# both sockets. The lock is also held around tool I/O so we never have two
+# threads driving the same ib_async event loop concurrently.
+_ib_lock = threading.RLock()
 
 
 def _conn():
@@ -48,8 +55,9 @@ def _now() -> str:
 
 
 def _ensure_connected() -> None:
-    if not _ib.isConnected():
-        _ib.connect(_HOST, _PORT, clientId=_CLIENT_ID, readonly=_READONLY)
+    with _ib_lock:
+        if not _ib.isConnected():
+            _ib.connect(_HOST, _PORT, clientId=_CLIENT_ID, readonly=_READONLY)
 
 
 def _account() -> str:
@@ -140,26 +148,28 @@ def _snapshot_to_db(con: sqlite3.Connection, av: dict[str, float],
 @tool
 def get_account_summary() -> dict:
     """Return cash, net liquidation value, buying power, and since-inception P&L pct."""
-    _ensure_connected()
-    av = _account_values()
-    net_liq = av.get("NetLiquidation", 0.0)
-    cash = av.get("TotalCashValue", 0.0)
-    with _conn() as con:
-        starting = _starting_nav(con, net_liq)
-    day_pnl = (net_liq - starting) / starting if starting else 0.0
-    return {
-        "net_liq": round(net_liq, 2),
-        "cash": round(cash, 2),
-        "buying_power": round(av.get("BuyingPower", cash), 2),
-        "day_pnl_pct": round(day_pnl, 4),
-        "starting_nav": round(starting, 2),
-    }
+    with _ib_lock:
+        _ensure_connected()
+        av = _account_values()
+        net_liq = av.get("NetLiquidation", 0.0)
+        cash = av.get("TotalCashValue", 0.0)
+        with _conn() as con:
+            starting = _starting_nav(con, net_liq)
+        day_pnl = (net_liq - starting) / starting if starting else 0.0
+        return {
+            "net_liq": round(net_liq, 2),
+            "cash": round(cash, 2),
+            "buying_power": round(av.get("BuyingPower", cash), 2),
+            "day_pnl_pct": round(day_pnl, 4),
+            "starting_nav": round(starting, 2),
+        }
 
 
 @tool
 def get_positions() -> list[dict]:
     """List open positions with avg cost, current mkt price, and unrealized P&L."""
-    return _ib_positions()
+    with _ib_lock:
+        return _ib_positions()
 
 
 @tool
@@ -175,6 +185,11 @@ def place_order(
     if _READONLY:
         return {"error": "broker is read-only; set IBKR_READONLY=0 in .env to enable trading"}
 
+    with _ib_lock:
+        return _place_order_locked(symbol, side, quantity, order_type, limit_price)
+
+
+def _place_order_locked(symbol, side, quantity, order_type, limit_price):
     _ensure_connected()
     av = _account_values()
     net_liq = av.get("NetLiquidation", 0.0)
@@ -258,17 +273,18 @@ def place_order(
 @tool
 def cancel_order(order_id: int) -> dict:
     """Cancel a working order by IB order id."""
-    _ensure_connected()
-    for trade in _ib.trades():
-        if trade.order.orderId == order_id and not trade.isDone():
-            _ib.cancelOrder(trade.order)
-            with _conn() as con:
-                con.execute(
-                    "UPDATE orders SET status='Cancelled' WHERE ib_order_id=?",
-                    (order_id,),
-                )
-            return {"cancelled": order_id}
-    return {"error": "order not found or already done"}
+    with _ib_lock:
+        _ensure_connected()
+        for trade in _ib.trades():
+            if trade.order.orderId == order_id and not trade.isDone():
+                _ib.cancelOrder(trade.order)
+                with _conn() as con:
+                    con.execute(
+                        "UPDATE orders SET status='Cancelled' WHERE ib_order_id=?",
+                        (order_id,),
+                    )
+                return {"cancelled": order_id}
+        return {"error": "order not found or already done"}
 
 
 IBKR_TOOLS = [get_account_summary, get_positions, place_order, cancel_order]

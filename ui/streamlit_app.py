@@ -1,29 +1,30 @@
 """Streamlit UI for the paper-trading learning system.
 
-Dev-mode shortcut (current): clicking "Step the agent" runs a tick inline
-in the Streamlit process. Per supplement §10 the final design is daemon-
-owned: UI writes data/manual_tick.flag and the daemon picks it up. We'll
-switch when the daemon lands. Until then, do NOT run agent_oneshot and
-this UI concurrently — both would use the same IBKR clientId.
+Step button writes data/manual_tick.flag; the daemon (agent/daemon.py)
+picks it up and runs the tick on its own IB connection (clientId=11).
+The UI process should use IBKR_CLIENT_ID=12 — launch via scripts/run_ui.sh.
 
-Run: .venv/bin/streamlit run ui/streamlit_app.py
+Run: ./scripts/run_ui.sh   (or  IBKR_CLIENT_ID=12 streamlit run ui/streamlit_app.py)
 """
 
 from __future__ import annotations
 
-import datetime as dt
 import json
+import re
 import sqlite3
+import time
 from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from agent.runner import build_agent, build_tick_inputs, step_once
 from tools.ibkr import get_account_summary, get_positions
 
-DB = Path(__file__).resolve().parents[1] / "data" / "trader.db"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DB = REPO_ROOT / "data" / "trader.db"
+FLAG_FILE = REPO_ROOT / "data" / "manual_tick.flag"
+DAEMON_LOG = REPO_ROOT / "data" / "daemon.log"
 
 st.set_page_config(page_title="LLM Paper Trader", layout="wide")
 
@@ -89,26 +90,6 @@ def clear_caches() -> None:
 
 # ---------- session state ----------
 
-if "blocks" not in st.session_state:
-    # Compacted view of a tick. Each block is one of:
-    #   {"type": "text", "content": str}            # accumulated AI prose
-    #   {"type": "tool_call", "name": str, "args": dict}
-    #   {"type": "tool_result", "name": str, "content": Any}
-    st.session_state.blocks = []
-if "tick_key" not in st.session_state:
-    st.session_state.tick_key = None
-if "running" not in st.session_state:
-    st.session_state.running = False
-if "agent" not in st.session_state:
-    st.session_state.agent = None
-
-
-def _get_agent():
-    if st.session_state.agent is None:
-        st.session_state.agent = build_agent()
-    return st.session_state.agent
-
-
 # ---------- sidebar ----------
 
 with st.sidebar:
@@ -128,15 +109,27 @@ with st.sidebar:
         st.error(f"IB not reachable: {e}")
 
     st.divider()
-    step_btn = st.button("Step the agent", type="primary",
-                         disabled=st.session_state.running, use_container_width=True)
+    queued = FLAG_FILE.exists()
+    step_btn = st.button(
+        "Step the agent",
+        type="primary",
+        disabled=queued,
+        use_container_width=True,
+    )
+    if step_btn:
+        FLAG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        FLAG_FILE.touch()
+        st.toast("Manual tick queued — daemon will pick it up within ~5s.")
+        st.rerun()
+    if queued:
+        st.caption("⏳ Manual tick queued. Waiting for daemon…")
     if st.button("Refresh data", use_container_width=True):
         clear_caches()
         st.rerun()
 
     st.divider()
-    st.caption("Dev mode: tick runs inline. When the daemon lands, this "
-               "button will write `data/manual_tick.flag` instead.")
+    st.caption("Step writes `data/manual_tick.flag`. The daemon "
+               "(`python -m agent.daemon`, clientId=11) runs the tick.")
 
 
 # ---------- main tabs ----------
@@ -146,38 +139,114 @@ tab_live, tab_pos, tab_nav, tab_journal, tab_orders = st.tabs(
 )
 
 
-def _render_block(target, block: dict) -> None:
-    """Render one finalized block into `target` (a container or st)."""
-    t = block["type"]
-    if t == "text":
-        target.markdown(block["content"])
+_LOG_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ \w+ (.*)$")
+_EV_BLOB = re.compile(r"ev (\{.*\})\s*$")
+
+
+def _read_log_lines(path: Path, n: int = 2000) -> list[str]:
+    if not path.exists():
+        return []
+    try:
+        with path.open("rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            chunk = min(size, 200_000)
+            f.seek(size - chunk)
+            data = f.read().decode("utf-8", errors="replace")
+        return data.splitlines()[-n:]
+    except Exception:
+        return []
+
+
+def _current_tick_events(lines: list[str]) -> tuple[str | None, bool, list[dict]]:
+    """Find the most recent `Tick start` and return:
+      (tick_key, in_progress, events)
+    where events is a list of dicts with keys:
+      type: 'start' | 'llm' | 'tool_call' | 'tool_result' | 'done' | 'failed'
+      ts:   'HH:MM:SS'
+      name: str (for tool_*)
+      args/content: original JSON value (for tool_*)
+    """
+    start_idx = None
+    tick_key = None
+    for i in range(len(lines) - 1, -1, -1):
+        if "Tick start" in lines[i]:
+            start_idx = i
+            m = re.search(r"tick_key=(\S+)", lines[i])
+            if m:
+                tick_key = m.group(1)
+            break
+    if start_idx is None:
+        return None, False, []
+
+    in_progress = True
+    events: list[dict] = []
+    for line in lines[start_idx:]:
+        m = _LOG_LINE.match(line)
+        if not m:
+            continue
+        ts = m.group(1)[11:]
+        body = m.group(2)
+        if "Tick start" in body:
+            events.append({"type": "start", "ts": ts})
+        elif "Tick done" in body:
+            events.append({"type": "done", "ts": ts})
+            in_progress = False
+        elif "Tick failed" in body:
+            events.append({"type": "failed", "ts": ts})
+            in_progress = False
+        elif "HTTP/1.1 200 OK" in body and "chat/completions" in body:
+            events.append({"type": "llm", "ts": ts})
+        else:
+            blob = _EV_BLOB.search(body)
+            if not blob:
+                continue
+            try:
+                ev = json.loads(blob.group(1))
+            except Exception:
+                continue
+            kind = ev.get("kind")
+            if kind == "tool_call":
+                events.append({"type": "tool_call", "ts": ts,
+                               "name": ev.get("name"), "args": ev.get("args")})
+            elif kind == "tool_result":
+                events.append({"type": "tool_result", "ts": ts,
+                               "name": ev.get("name"), "content": ev.get("content")})
+            # ai_text is intentionally dropped — daemon truncates them to
+            # 2000 chars and a chunk-per-line dump is noisy. Could be added
+            # back as a concatenated paragraph between LLM turns.
+    return tick_key, in_progress, events
+
+
+def _render_event(ev: dict) -> None:
+    t = ev["type"]
+    ts = ev["ts"]
+    if t == "start":
+        st.markdown(f"`{ts}` 🟢 **tick started**")
+    elif t == "done":
+        st.markdown(f"`{ts}` ✅ **tick done**")
+    elif t == "failed":
+        st.markdown(f"`{ts}` ❌ **tick failed**")
+    elif t == "llm":
+        st.markdown(f"`{ts}` 💭 LLM response")
     elif t == "tool_call":
-        args = block.get("args") or {}
+        name = ev.get("name", "?")
+        args = ev.get("args") or {}
         try:
-            rendered = json.dumps(args, indent=2, default=str)
+            args_str = json.dumps(args, indent=2, default=str)
         except Exception:
-            rendered = str(args)
-        with target.expander(f"→ tool_call  `{block['name']}`", expanded=False):
-            st.code(rendered[:2000], language="json")
+            args_str = str(args)
+        with st.expander(f"`{ts}` → tool_call  **{name}**", expanded=False):
+            st.code(args_str[:4000], language="json")
     elif t == "tool_result":
-        content = block.get("content")
+        name = ev.get("name", "?")
+        content = ev.get("content")
         try:
-            rendered = json.dumps(content, indent=2, default=str)
+            content_str = json.dumps(content, indent=2, default=str)
         except Exception:
-            rendered = str(content)
-        with target.expander(f"← tool_result  `{block['name']}`", expanded=False):
-            st.code(rendered[:4000], language="json")
-
-
-def _block_summary(blocks: list[dict]) -> str:
-    counts: dict[str, int] = {}
-    for b in blocks:
-        if b["type"] == "tool_call":
-            counts[b["name"]] = counts.get(b["name"], 0) + 1
-    if not counts:
-        return "no tool calls"
-    parts = [f"{n}× `{name}`" for name, n in sorted(counts.items(), key=lambda x: -x[1])]
-    return " · ".join(parts)
+            content_str = str(content)
+        with st.expander(f"`{ts}` ← tool_result  **{name}**", expanded=False):
+            st.code(content_str[:8000], language="json")
 
 
 with tab_live:
@@ -204,62 +273,33 @@ with tab_live:
 
     st.divider()
 
-    # --- bottom: raw trace ---
-    header = st.empty()
-    trace = st.container(border=True)
+    # --- bottom: live tick trace (auto-refresh while in progress) ---
+    lines = _read_log_lines(DAEMON_LOG)
+    tick_key, in_progress, events = _current_tick_events(lines)
+    flag_queued = FLAG_FILE.exists()
 
-    # Replay finalized blocks first (so reruns don't blank the trace).
-    for b in st.session_state.blocks:
-        _render_block(trace, b)
-
-    if st.session_state.tick_key:
-        header.caption(
-            f"Trace · tick `{st.session_state.tick_key}` · "
-            f"{_block_summary(st.session_state.blocks)}"
-        )
+    if flag_queued and not in_progress:
+        st.info("⏳ Manual tick queued — waiting for daemon (next poll within ~5s)…")
+    elif in_progress and tick_key:
+        st.info(f"🟢 Tick **`{tick_key}`** in progress — {len(events)} events so far")
+    elif tick_key:
+        st.success(f"Last tick **`{tick_key}`** — {len(events)} events")
     else:
-        header.caption("Trace")
+        st.caption("No ticks yet today.")
 
-    if step_btn and not st.session_state.running:
-        st.session_state.running = True
-        st.session_state.blocks = []
-        agent = _get_agent()
-        tick_key, user_msg = build_tick_inputs()
-        st.session_state.tick_key = tick_key
-        trace.info(f"Tick {tick_key} starting…")
+    if events:
+        st.caption("Trace")
+        trace = st.container(border=True)
+        with trace:
+            for ev in events:
+                _render_event(ev)
+    else:
+        st.caption(f"Daemon log empty at `{DAEMON_LOG.relative_to(REPO_ROOT)}` — is the daemon running?")
 
-        text_buf = ""
-        text_ph = trace.empty()  # placeholder for the currently-streaming text block
-        try:
-            for ev in step_once(agent, user_msg, tick_key):
-                kind = ev["kind"]
-                if kind == "ai_text":
-                    text_buf += ev["content"]
-                    text_ph.markdown(text_buf)
-                else:
-                    # Flush the in-progress text block into session state,
-                    # then render the tool event and open a fresh text placeholder.
-                    if text_buf:
-                        st.session_state.blocks.append({"type": "text", "content": text_buf})
-                        text_buf = ""
-                    block = {"type": kind, "name": ev["name"]}
-                    if kind == "tool_call":
-                        block["args"] = ev.get("args")
-                    else:
-                        block["content"] = ev.get("content")
-                    st.session_state.blocks.append(block)
-                    _render_block(trace, block)
-                    text_ph = trace.empty()
-            # End of stream: persist any trailing text block.
-            if text_buf:
-                st.session_state.blocks.append({"type": "text", "content": text_buf})
-            trace.success("Tick complete.")
-        except Exception as e:
-            trace.error(f"Tick failed: {e}")
-        finally:
-            st.session_state.running = False
-            clear_caches()
-            st.rerun()
+    # Auto-refresh while a tick is active so events stream in (~500 ms).
+    if flag_queued or in_progress:
+        time.sleep(0.5)
+        st.rerun()
 
 
 with tab_pos:

@@ -35,14 +35,16 @@ mental-model shortcut, not the spec.
 ## Folder map
 
 ```
-data/         # gitignored — trader.db (journal) + langgraph.db (checkpoints)
+data/         # gitignored — trader.db (journal), langgraph.db (checkpoints),
+              # daemon.{log,stdout.log,stderr.log}, manual_tick.flag
 skills/       # runtime SKILL.md folders the agent loads via DeepAgents
 tools/        # market_data, ibkr (real ib_async), ibkr_fake (preserved), journal, guardrails
-agent/        # runner (build_agent + step_once), system_prompts, reconcile, daemon (TODO)
+agent/        # runner (build_agent + step_once), system_prompts, reconcile, daemon
 ui/           # streamlit_app.py
-scripts/      # init_db, smoke_test_data, agent_oneshot, install_skills.sh
+scripts/      # init_db, smoke_test_data, agent_oneshot, install_skills.sh,
+              # run_ui.sh, daemon_{start,stop,status}.sh, kill_all.sh
 vendor/       # gitignored — install_skills.sh clones source repos here
-deploy/       # launchd plist
+deploy/       # launchd plist (com.you.llminvestor.plist)
 docs/         # the two design PDFs
 ```
 
@@ -86,6 +88,17 @@ Enforced in `tools/ibkr.py` + `tools/guardrails.py`, not in the prompt:
 - **Allowlist enforcement is in code, in the tool wrapper, period.** The
   model can attempt anything; the tool refuses.
 
+## Working with the human
+
+- **Always debug yourself before asking for output.** If something fails on
+  the user's end, reproduce it locally — run the daemon in the background
+  with output redirected to `/tmp/`, kick the UI with `streamlit run ...
+  --server.headless true`, `curl` endpoints, etc. Only ask the user to
+  paste logs if you genuinely lack the ability to run it (e.g. they're on a
+  different machine, or the bug needs a UI click you can't script).
+- Long logs are a friction tax on the user. Prefer running headless and
+  `grep`-ing for the symptom over copy/paste.
+
 ## Hard rules for any contributor (including future Claude sessions)
 
 - **Never commit `.env` or anything under `data/`.** Both are in `.gitignore`.
@@ -98,31 +111,41 @@ Enforced in `tools/ibkr.py` + `tools/guardrails.py`, not in the prompt:
 
 ## How to run
 
+One-time setup:
 ```bash
-uv sync --extra ibkr           # ib_async pulled by the [ibkr] extra
-cp .env.example .env           # then fill in keys
-./scripts/install_skills.sh    # AFTER inspecting each upstream SKILL.md
+uv sync --extra ibkr            # ib_async pulled by the [ibkr] extra
+cp .env.example .env            # then fill in keys
+./scripts/install_skills.sh     # AFTER inspecting each upstream SKILL.md
 python scripts/init_db.py
-python scripts/smoke_test_data.py        # market-data tools, no IB needed
-# --- below requires TWS or IB Gateway running on 127.0.0.1:7497 (paper) ---
-python -m scripts.ib_smoke               # read-only IB sanity check
-python -m scripts.agent_oneshot          # one tick, stdout trace
-streamlit run ui/streamlit_app.py        # UI on http://localhost:8501
+python scripts/smoke_test_data.py   # market-data tools, no IB needed
 ```
+
+Day-to-day (TWS / IB Gateway on 127.0.0.1:7497 paper):
+```bash
+./scripts/daemon_start.sh       # launchctl load — daemon survives reboots
+./scripts/daemon_status.sh      # is it alive? + tail of daemon.log
+./scripts/daemon_stop.sh        # launchctl unload
+./scripts/run_ui.sh             # UI on :8501 (clientId=12)
+./scripts/kill_all.sh           # nuke daemons + UI + show stale IB sockets
+```
+
+The daemon owns scheduled ticks (09:35 / 12:00 / 15:45 ET, weekdays) and the
+manual-tick flag. The UI's "Step the agent" button writes
+`data/manual_tick.flag`; the daemon picks it up within ~5s. Don't run
+`agent_oneshot` while the daemon is up — both will fight for `clientId=11`
+unless you override the env var.
 
 `IBKR_READONLY=1` (default) makes `place_order` short-circuit before any IB
 call — flip to `0` in `.env` AND uncheck Read-Only in TWS API settings when
 you actually want orders to fire. Restart any long-lived process after
 editing `.env`.
 
-Launchd daemon comes in a later phase. Streamlit UI + real IBKR are wired up
-as of session 2 — run `streamlit run ui/streamlit_app.py` after `uv sync
---extra ibkr` and you'll have everything except scheduled ticks.
+## Current state (end of session 4)
 
-## Current state (end of session 2)
-
-**Phase 1 done. Chunks E (Streamlit UI) and F (real IBKR) done.** Agent ticks
-run end-to-end against the real IB paper broker, with a live UI:
+**Phase 1 done. Operational.** Daemon + scheduled ticks + launchd
+integration + flag-file handoff + concurrency-safe IB lock + filtered live
+UI. Agent ticks run end-to-end against the real IB paper broker, with a
+long-running daemon owning the IB socket:
 - 5 market-data tools (`tools/market_data.py`): yfinance quote/history, FMP
   `/stable` fundamentals, Finnhub news, FRED macro. All return `{"error": ...}`
   on failure rather than raising.
@@ -155,12 +178,12 @@ run end-to-end against the real IB paper broker, with a live UI:
   positions + trades, compares to DB, rewrites the snapshot on mismatch, and
   writes a `RECONCILE` decision row so the journal stays honest.
 - **Streamlit UI (`ui/streamlit_app.py`)**: sidebar account snapshot + "Step
-  the agent" button; tabs for Live trace, Positions, NAV chart (plotly),
-  decisions Journal, Orders/Fills. Live trace buffers `ai_text` chunks into
-  one streaming markdown block (per-token rendering would put each word on
-  its own line) and collapses tool calls/results into expanders. The "Latest
-  decision" panel above the trace pulls from the journal so the human-readable
-  verdict is always on top.
+  the agent" button (writes `data/manual_tick.flag`); tabs for Live trace,
+  Positions, NAV chart (plotly), decisions Journal, Orders/Fills. Live tab
+  polls `data/daemon.log` every 500ms while a tick is in progress, filters
+  to milestones (Tick start/done/failed, LLM response, tool_call,
+  tool_result), and renders each tool call/result as a click-to-expand JSON
+  block. Auto-refresh stops when the tick ends.
 - 9 skills indexed: 4 custom (market-data-yfinance, ibkr-paper-trading,
   position-sizing, trade-journal) + 5 external (buffett, comps-analysis,
   dcf-model, analyzing-financial-statements, creating-financial-models)
@@ -195,11 +218,52 @@ run end-to-end against the real IB paper broker, with a live UI:
 
 ### What's NOT yet built
 
-- **Daemon / launchd plist** (supplement §1). The "scheduled tick" loop.
-  Until this exists the UI's "Step the agent" runs ticks inline; once it
-  exists, the UI should switch to writing `data/manual_tick.flag` per §10
-  so daemon + UI don't fight over the IB socket / SqliteSaver.
+- **First real fill captured in the journal.** As of session 4 end, the
+  daemon ticks but no orders have actually filled — testing has been after
+  hours and the soft "no after-hours" rule in the system prompt keeps Kimi
+  conservative. Should resolve on the first scheduled tick during regular
+  hours (09:35 ET weekday).
 - **xlsx skill** — intentionally dropped from v1.
+
+### Session 3 additions
+
+- `agent/daemon.py` — owns the agent + IB connection (clientId=11). Loop:
+  reconcile at boot → poll every 5s for scheduled ET slots or
+  `data/manual_tick.flag`. Each tick goes through the same
+  `build_tick_inputs` / `step_once` path as oneshot and UI. Events stream
+  into `data/daemon.log` (rotating, 5MB × 3).
+- `ui/streamlit_app.py` Step button writes `data/manual_tick.flag` instead
+  of running ticks inline (which fought the daemon for the IB socket).
+- `scripts/run_ui.sh` — wrapper that sets `IBKR_CLIENT_ID=12`.
+- `deploy/com.you.llminvestor.plist` — caffeinate -i wrapper around
+  `python -m agent.daemon`, `IBKR_CLIENT_ID=11`, RunAtLoad + KeepAlive,
+  stdout/stderr → `data/daemon.{stdout,stderr}.log`.
+
+### Session 4 additions
+
+- **IB connection lock** in `tools/ibkr.py` (`_ib_lock = RLock()`).
+  LangGraph's `ToolNode` dispatches the LLM's tool calls in parallel; the
+  daemon's first real tick had two threads both call `_ib.connect(...)` at
+  the same time, IB rejected the second with "clientId already in use", and
+  the whole tick crashed. The lock now serializes both connect and tool
+  I/O. All four IB tools (`get_account_summary`, `get_positions`,
+  `place_order`, `cancel_order`) hold the lock for their full body.
+- **Live tab rewrite.** When ticks moved to the daemon process the UI lost
+  its in-process event stream. The new live tab parses `data/daemon.log`,
+  finds the most recent `Tick start`, renders filtered events with
+  expanders for `tool_call`/`tool_result` payloads, and auto-reruns every
+  500ms while the tick is active (no rerun when idle).
+- **Operational scripts** in `scripts/`:
+  - `daemon_start.sh` / `daemon_stop.sh` / `daemon_status.sh` — thin
+    wrappers around `launchctl load/unload/list`. `daemon_status.sh` also
+    tails `data/daemon.log` and `data/daemon.stderr.log` so a single
+    invocation answers "is it alive and what did it do last."
+  - `kill_all.sh` — `pkill -9` for `agent.daemon`, `scripts.agent_oneshot`,
+    and the streamlit UI; reports leftover ESTABLISHED sockets on :7497;
+    clears `data/manual_tick.flag`. Does NOT touch the launchd plist —
+    `daemon_stop.sh` for that.
+- **Plist now loaded** via `daemon_start.sh`. The daemon is the canonical
+  way to tick; `python -m agent.daemon` by hand is a debugging affordance.
 
 ### Known gotchas / non-obvious decisions
 
@@ -246,32 +310,48 @@ run end-to-end against the real IB paper broker, with a live UI:
     coupling to IB market-data subscriptions and keeps prices consistent
     between fake and real. If IB-side quotes are ever needed, add a
     `reqMktData` path — for now yfinance is enough.
-13. **Streamlit text-streaming gotcha.** Calling `st.markdown(chunk)` per
-    token puts each chunk on its own line. The UI keeps a single `st.empty()`
-    placeholder per AI turn and writes the *growing* buffer via
-    `placeholder.markdown(text_buf)` so chunks compose into one paragraph.
-    Tool events flush the buffer and open a fresh placeholder.
-14. **UI and `agent_oneshot.py` both use clientId=13** by default. Don't run
-    them concurrently — IB will drop one connection. Once the daemon exists
-    (daemon=11, UI=12, REPL=13) this collision goes away.
+13. **UI is now log-poll based, not stream-based.** Ticks live in the
+    daemon process; Streamlit can't subscribe to the agent stream
+    cross-process. The Live tab parses `data/daemon.log` and re-runs every
+    500ms while a tick is active. Sub-500ms is possible but Streamlit
+    rerun-during-rerun gets clobbered by user interaction (Step button,
+    tab switch). 500ms feels live enough.
+14. **clientId convention is now enforced per-launcher**:
+    daemon=11 (forced in `agent/daemon.py` *before* importing `tools.ibkr`,
+    plus the launchd plist sets it via `EnvironmentVariables`),
+    UI=12 (set by `scripts/run_ui.sh`),
+    REPL/oneshot=13 (`.env.example` default). Plain
+    `streamlit run ui/streamlit_app.py` will pick up 13 from `.env` and
+    fight the oneshot script — always launch the UI via the script.
+15. **Daemon manual-tick contract**: the daemon `unlink()`s the flag
+    *before* running the tick, so a crash mid-tick doesn't loop forever.
+    Trade-off: if the daemon dies between unlink and tick-start, the click
+    is lost — re-click the UI button.
+16. **`util.startLoop()` is still imported in `tools/ibkr.py`** and runs at
+    module load. In the daemon process this is fine (no other asyncio loop
+    is running yet), but it's why we *must* keep `tools/ibkr` import inside
+    the daemon module rather than refactoring connection setup into the
+    main loop.
+17. **Orphan Python procs hold clientId 11.** A `kill -9` mid-tick (or a
+    terminal that goes away while the daemon is foregrounded) can leave a
+    Python child still holding the IB socket. The next launchctl-spawned
+    daemon then can't grab clientId 11. `./scripts/kill_all.sh` reports
+    ESTABLISHED sockets on :7497 — if a row mentions `python`, kill that
+    pid manually.
+18. **LangGraph tools run in parallel** by default. Any new tool that
+    touches shared state (DB, network singletons) must be thread-safe.
+    `tools/ibkr.py` uses an RLock; `tools/journal.py` and `tools/market_data.py`
+    are fine because each call opens its own `sqlite3.connect(...)` / HTTP
+    session.
 
 ### To resume — next session
 
-**Daemon + launchd plist** (supplement §1). The remaining v1 piece:
-- `agent/daemon.py` — long-running process that owns `build_agent()` and the
-  IB connection (`clientId=11`). Checks the clock against
-  `TICK_MINUTES = [(9,35), (12,0), (15,45)]` ET, runs `step_once` at each.
-  Also polls `data/manual_tick.flag` so the UI's Step button works via the
-  flag-file pattern from §10 instead of running inline.
-- Switch `ui/streamlit_app.py`'s Step button from inline-run to
-  `Path("data/manual_tick.flag").touch()`. Set UI's `IBKR_CLIENT_ID=12` so
-  it can keep its own read-only connection for quotes/positions display
-  without fighting the daemon.
-- `deploy/com.you.llminvestor.plist` — launchd plist with `caffeinate -i`
-  per supplement §1.2. Defer until the daemon loop is proven by hand first.
-- Sleep prevention (§1.3): user has to install Amphetamine or use clamshell
-  mode; not something we can automate.
-
-Optional polish after that:
+- **Capture the first real fill.** First scheduled tick during regular
+  hours (09:35 ET) with `IBKR_READONLY=0` should produce an actual order in
+  the `orders` table and a corresponding `fills` row. Confirm via the UI
+  Orders/Fills tab and in TWS itself.
+- **Sleep prevention (§1.3):** install Amphetamine or use clamshell mode —
+  `caffeinate -i` keeps the system idle-awake but won't fight display sleep
+  on a closed lid alone.
 - Use IB's `reqPnL` for true intraday day-PnL instead of since-inception.
 - Cost/cache improvements (supplement §4) — not urgent at ~$0.10/tick.
