@@ -37,8 +37,8 @@ mental-model shortcut, not the spec.
 ```
 data/         # gitignored — trader.db (journal) + langgraph.db (checkpoints)
 skills/       # runtime SKILL.md folders the agent loads via DeepAgents
-tools/        # python @tool functions (market_data, ibkr, journal, guardrails)
-agent/        # build_agent, system_prompts, runner, daemon, reconcile
+tools/        # market_data, ibkr (real ib_async), ibkr_fake (preserved), journal, guardrails
+agent/        # runner (build_agent + step_once), system_prompts, reconcile, daemon (TODO)
 ui/           # streamlit_app.py
 scripts/      # init_db, smoke_test_data, agent_oneshot, install_skills.sh
 vendor/       # gitignored — install_skills.sh clones source repos here
@@ -96,28 +96,49 @@ Enforced in `tools/ibkr.py` + `tools/guardrails.py`, not in the prompt:
 - **Each tick is a fresh thread_id** (the `tick_key`). Don't try to keep one
   infinite thread.
 
-## How to run (once Phase 0 is implemented — not yet)
+## How to run
 
 ```bash
-uv sync
-cp .env.example .env       # then fill in keys
-./scripts/install_skills.sh   # AFTER inspecting each upstream SKILL.md
+uv sync --extra ibkr           # ib_async pulled by the [ibkr] extra
+cp .env.example .env           # then fill in keys
+./scripts/install_skills.sh    # AFTER inspecting each upstream SKILL.md
 python scripts/init_db.py
-python scripts/smoke_test_data.py
-python scripts/agent_oneshot.py    # one tick against fake broker
+python scripts/smoke_test_data.py        # market-data tools, no IB needed
+# --- below requires TWS or IB Gateway running on 127.0.0.1:7497 (paper) ---
+python -m scripts.ib_smoke               # read-only IB sanity check
+python -m scripts.agent_oneshot          # one tick, stdout trace
+streamlit run ui/streamlit_app.py        # UI on http://localhost:8501
 ```
 
-Streamlit UI and the launchd daemon come in later phases.
+`IBKR_READONLY=1` (default) makes `place_order` short-circuit before any IB
+call — flip to `0` in `.env` AND uncheck Read-Only in TWS API settings when
+you actually want orders to fire. Restart any long-lived process after
+editing `.env`.
 
-## Current state (end of session 1)
+Launchd daemon comes in a later phase. Streamlit UI + real IBKR are wired up
+as of session 2 — run `streamlit run ui/streamlit_app.py` after `uv sync
+--extra ibkr` and you'll have everything except scheduled ticks.
 
-**Phase 1 done against a fake in-memory broker.** Agent ticks work end-to-end:
+## Current state (end of session 2)
+
+**Phase 1 done. Chunks E (Streamlit UI) and F (real IBKR) done.** Agent ticks
+run end-to-end against the real IB paper broker, with a live UI:
 - 5 market-data tools (`tools/market_data.py`): yfinance quote/history, FMP
   `/stable` fundamentals, Finnhub news, FRED macro. All return `{"error": ...}`
   on failure rather than raising.
-- Fake broker (`tools/ibkr.py`) with full guardrail stack
-  (`tools/guardrails.py`) — allowlist, position/order/cash caps, daily-loss
-  circuit breaker, long-only enforcement.
+- **Real IB broker (`tools/ibkr.py`)** via `ib_async` against TWS/Gateway on
+  127.0.0.1:7497. Same 4 tool signatures as the old fake broker so the agent
+  code didn't change. Connects lazily on first call. Account state pulled
+  from IB (`NetLiquidation`, `TotalCashValue`, `BuyingPower`); reference
+  prices via yfinance (no IB market-data subscription needed). Module-level
+  `IB()` singleton; `util.startLoop()` enables sync use under Streamlit/REPL.
+- **Fake broker preserved** at `tools/ibkr_fake.py` — swap by changing one
+  import in `agent/runner.py` if you need a hermetic test.
+- Guardrail stack (`tools/guardrails.py`) unchanged — allowlist, position/
+  order/cash caps, daily-loss circuit breaker, long-only enforcement.
+- **Two-layer order safety**: `IBKR_READONLY=1` env flag short-circuits
+  `place_order` before any IB call. Independent of TWS's "Read-Only API"
+  toggle. Both default to read-only; you have to flip both off to trade.
 - Trade journal (`tools/journal.py`) — `write_decision` + `read_recent_decisions`
   against `data/trader.db`.
 - DeepAgents agent (`agent/runner.py`) wired up with **Kimi K2.6** via
@@ -125,14 +146,31 @@ Streamlit UI and the launchd daemon come in later phases.
   `agent/system_prompts.py`, `SqliteSaver` at `data/langgraph.db`,
   `FilesystemBackend(root_dir=skills/, virtual_mode=True)` chrooting the agent
   to skills/, write-deny permission.
+- **Shared tick helpers in `agent/runner.py`**: `build_tick_inputs()` returns
+  `(tick_key, user_msg)` for a single tick; `step_once(agent, user_msg,
+  tick_key)` is a generator yielding typed events
+  (`{"kind": "ai_text"|"tool_call"|"tool_result", ...}`). Both the one-shot
+  script and the Streamlit UI consume this generator — single source of truth.
+- **`agent/reconcile.py`** — `reconcile_at_boot()` per supplement §3. Pulls IB
+  positions + trades, compares to DB, rewrites the snapshot on mismatch, and
+  writes a `RECONCILE` decision row so the journal stays honest.
+- **Streamlit UI (`ui/streamlit_app.py`)**: sidebar account snapshot + "Step
+  the agent" button; tabs for Live trace, Positions, NAV chart (plotly),
+  decisions Journal, Orders/Fills. Live trace buffers `ai_text` chunks into
+  one streaming markdown block (per-token rendering would put each word on
+  its own line) and collapses tool calls/results into expanders. The "Latest
+  decision" panel above the trace pulls from the journal so the human-readable
+  verdict is always on top.
 - 9 skills indexed: 4 custom (market-data-yfinance, ibkr-paper-trading,
   position-sizing, trade-journal) + 5 external (buffett, comps-analysis,
   dcf-model, analyzing-financial-statements, creating-financial-models)
   installed via `scripts/install_skills.sh` into `skills/`. Progressive
   disclosure verified: agent reads SKILL.md bodies via `read_file` on demand.
 - Broker state persists across ticks: `place_order` writes through to
-  `orders`, `fills`, `positions_snapshot`, `nav_snapshot`. Module-load
-  rehydrates from latest snapshots. `starting_nav` anchors at $100k.
+  `orders`, `fills`, `positions_snapshot`, `nav_snapshot`. With the real
+  broker IB is the truth for positions/cash; the DB is the journal. The
+  first `nav_snapshot` row anchors `starting_nav` (typically ~$1M on a fresh
+  IB paper account, vs $100k on the fake broker).
 
 ### What's been tested
 
@@ -149,16 +187,18 @@ Streamlit UI and the launchd daemon come in later phases.
   (`write_file` anywhere → denied) confirmed.
 - 4 full `scripts/agent_oneshot.py` runs, agent reading multiple SKILL.md
   bodies and writing journal entries.
+- `scripts/ib_smoke.py` — read-only connect + account summary + positions +
+  reconcile. Passes against live IB paper account (clientId=13).
+- One full Streamlit tick: agent ran Buffett filter, sized a 121-share MSFT
+  LMT at $412.50, was refused by the `IBKR_READONLY=1` soft-block, and
+  journaled the refusal correctly.
 
 ### What's NOT yet built
 
-- **Streamlit UI** (v1 §F + supplement §10). Reasoning trace is only visible
-  via stdout when running `agent_oneshot.py`. Chunk E.
-- **Real IBKR** (`ib_async` against TWS / IB Gateway). Currently using the
-  in-memory fake broker. Chunk F. `ib_async` is in `[ibkr]` optional extra —
-  `uv sync --extra ibkr` when ready. Also need `agent/reconcile.py` per
-  supplement §3.
-- **Daemon / launchd plist** (supplement §1). Chunk after F.
+- **Daemon / launchd plist** (supplement §1). The "scheduled tick" loop.
+  Until this exists the UI's "Step the agent" runs ticks inline; once it
+  exists, the UI should switch to writing `data/manual_tick.flag` per §10
+  so daemon + UI don't fight over the IB socket / SqliteSaver.
 - **xlsx skill** — intentionally dropped from v1.
 
 ### Known gotchas / non-obvious decisions
@@ -190,17 +230,48 @@ Streamlit UI and the launchd daemon come in later phases.
    supplement's `langchain>=0.3,<0.4` would conflict.
 8. **The skills repo paths in the original PDF were partly wrong** — see
    `scripts/install_skills.sh` for the correct upstream subpaths.
+9. **`IBKR_READONLY` is read at module import time** (`tools/ibkr.py` calls
+   `load_dotenv()` once). After editing `.env` you must restart any
+   long-lived process (Streamlit, REPL). Toggling Read-Only in TWS does NOT
+   affect the env flag — they're independent layers.
+10. **`util.startLoop()` at module load** in `tools/ibkr.py` patches the
+    asyncio loop with `nest_asyncio` so `ib_async`'s sync wrappers work
+    inside Streamlit (which already has a running loop). Without it,
+    `_ib.connect()` raises `RuntimeError: This event loop is already running`.
+11. **`starting_nav` carries over between brokers.** The fake broker seeds a
+    $100k row; switching to real IB without `scripts/reset_broker.py --all`
+    leaves the $100k anchor, so day_pnl_pct on the $1M IB account would
+    immediately show ~+900%. Always reset when switching brokers.
+12. **Reference prices come from yfinance even on the real broker.** Avoids
+    coupling to IB market-data subscriptions and keeps prices consistent
+    between fake and real. If IB-side quotes are ever needed, add a
+    `reqMktData` path — for now yfinance is enough.
+13. **Streamlit text-streaming gotcha.** Calling `st.markdown(chunk)` per
+    token puts each chunk on its own line. The UI keeps a single `st.empty()`
+    placeholder per AI turn and writes the *growing* buffer via
+    `placeholder.markdown(text_buf)` so chunks compose into one paragraph.
+    Tool events flush the buffer and open a fresh placeholder.
+14. **UI and `agent_oneshot.py` both use clientId=13** by default. Don't run
+    them concurrently — IB will drop one connection. Once the daemon exists
+    (daemon=11, UI=12, REPL=13) this collision goes away.
 
-### To resume
+### To resume — next session
 
-Most likely next chunk (user pending): **F: real IBKR**. Requires user to have
-IB Gateway running on port 7497 with API enabled + market-data acknowledgment
-signed in Client Portal. Then:
-- Add `agent/reconcile.py` (supplement §3) — sync DB ↔ IB at boot.
-- Port `tools/ibkr.py` from fake-state to `ib_async.IB().connect(...)`.
-  Tool signatures stay identical so the agent code doesn't change.
-- `uv sync --extra ibkr` to pull `ib_async`.
+**Daemon + launchd plist** (supplement §1). The remaining v1 piece:
+- `agent/daemon.py` — long-running process that owns `build_agent()` and the
+  IB connection (`clientId=11`). Checks the clock against
+  `TICK_MINUTES = [(9,35), (12,0), (15,45)]` ET, runs `step_once` at each.
+  Also polls `data/manual_tick.flag` so the UI's Step button works via the
+  flag-file pattern from §10 instead of running inline.
+- Switch `ui/streamlit_app.py`'s Step button from inline-run to
+  `Path("data/manual_tick.flag").touch()`. Set UI's `IBKR_CLIENT_ID=12` so
+  it can keep its own read-only connection for quotes/positions display
+  without fighting the daemon.
+- `deploy/com.you.llminvestor.plist` — launchd plist with `caffeinate -i`
+  per supplement §1.2. Defer until the daemon loop is proven by hand first.
+- Sleep prevention (§1.3): user has to install Amphetamine or use clamshell
+  mode; not something we can automate.
 
-Alternate: **E: Streamlit UI** if user wants visualization before real broker.
-Skeleton in v1 §F.3 + thinking-block branch can be dropped (Kimi has no
-thinking blocks).
+Optional polish after that:
+- Use IB's `reqPnL` for true intraday day-PnL instead of since-inception.
+- Cost/cache improvements (supplement §4) — not urgent at ~$0.10/tick.

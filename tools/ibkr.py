@@ -1,28 +1,42 @@
-"""Phase-0/1 FAKE broker. Same tool signatures as the eventual ib_async wrapper,
-so swapping later is a one-file change. State persists to data/trader.db
-(orders, fills, positions_snapshot, nav_snapshot) so ticks carry continuity."""
+"""Real IBKR broker via ib_async. Same tool signatures as tools/ibkr_fake.py
+so swapping is a one-line change in agent/runner.py.
+
+Connection settings come from .env:
+  IBKR_HOST=127.0.0.1
+  IBKR_PORT=7497            # paper; 7496 is live
+  IBKR_CLIENT_ID=13         # 11=daemon, 12=ui, 13=repl/oneshot
+  IBKR_READONLY=1           # set to 0 only when you actually want orders to fire
+  IBKR_FILL_TIMEOUT=30      # seconds to wait for terminal order state
+"""
 
 from __future__ import annotations
 
 import datetime as dt
-import json
+import os
 import sqlite3
 from pathlib import Path
 
 import yfinance as yf
+from dotenv import load_dotenv
+from ib_async import IB, LimitOrder, MarketOrder, Stock, util
 from langchain_core.tools import tool
 
 from .guardrails import validate_order
 
-_DB_PATH = Path(__file__).resolve().parents[1] / "data" / "trader.db"
-_STARTING_NAV = 100_000.0
+load_dotenv()
 
-_STATE: dict = {
-    "cash": _STARTING_NAV,
-    "starting_nav": _STARTING_NAV,
-    "positions": {},  # symbol -> {"qty": int, "avg_cost": float}
-    "next_order_id": 1,
-}
+# Enables nest_asyncio so sync .connect / .placeOrder calls work inside
+# scripts and Streamlit (both already have a running loop in some contexts).
+util.startLoop()
+
+_DB_PATH = Path(__file__).resolve().parents[1] / "data" / "trader.db"
+_HOST = os.environ.get("IBKR_HOST", "127.0.0.1")
+_PORT = int(os.environ.get("IBKR_PORT", "7497"))
+_CLIENT_ID = int(os.environ.get("IBKR_CLIENT_ID", "13"))
+_READONLY = os.environ.get("IBKR_READONLY", "1") not in ("0", "false", "False", "")
+_FILL_TIMEOUT = float(os.environ.get("IBKR_FILL_TIMEOUT", "30"))
+
+_ib = IB()
 
 
 def _conn():
@@ -33,137 +47,119 @@ def _now() -> str:
     return dt.datetime.utcnow().isoformat() + "Z"
 
 
-def _load_state() -> None:
-    """Rehydrate _STATE from SQLite. Falls back to defaults if DB is fresh."""
-    if not _DB_PATH.exists():
-        return
-    try:
-        with _conn() as con:
-            con.row_factory = sqlite3.Row
-            # Seed opening snapshot if table is empty so starting_nav anchors at $100k.
-            if not con.execute("SELECT 1 FROM nav_snapshot LIMIT 1").fetchone():
-                con.execute(
-                    "INSERT INTO nav_snapshot(ts, net_liq, cash, buying_power,"
-                    " day_pnl, unrealized, realized_ytd) VALUES (?,?,?,?,?,?,?)",
-                    (_now(), _STARTING_NAV, _STARTING_NAV, _STARTING_NAV, 0.0, 0.0, 0.0),
-                )
-            # Latest NAV snapshot → cash + starting_nav
-            row = con.execute(
-                "SELECT ts, net_liq, cash FROM nav_snapshot ORDER BY ts DESC LIMIT 1"
-            ).fetchone()
-            if row:
-                _STATE["cash"] = float(row["cash"])
-                first = con.execute(
-                    "SELECT net_liq FROM nav_snapshot ORDER BY ts ASC LIMIT 1"
-                ).fetchone()
-                _STATE["starting_nav"] = float(first["net_liq"]) if first else _STARTING_NAV
-            # Latest positions per symbol (where qty != 0)
-            latest = con.execute(
-                """
-                SELECT p.symbol, p.qty, p.avg_cost
-                FROM positions_snapshot p
-                JOIN (
-                    SELECT symbol, MAX(ts) AS mx FROM positions_snapshot GROUP BY symbol
-                ) m ON p.symbol = m.symbol AND p.ts = m.mx
-                WHERE p.qty != 0
-                """
-            ).fetchall()
-            _STATE["positions"] = {
-                r["symbol"]: {"qty": int(r["qty"]), "avg_cost": float(r["avg_cost"])}
-                for r in latest
-            }
-            # Next order id
-            row = con.execute("SELECT MAX(ib_order_id) AS mx FROM orders").fetchone()
-            _STATE["next_order_id"] = (int(row["mx"]) + 1) if row and row["mx"] else 1
-    except sqlite3.OperationalError:
-        # Tables missing — DB hasn't been initialized. Use defaults.
-        pass
+def _ensure_connected() -> None:
+    if not _ib.isConnected():
+        _ib.connect(_HOST, _PORT, clientId=_CLIENT_ID, readonly=_READONLY)
+
+
+def _account() -> str:
+    _ensure_connected()
+    accts = _ib.managedAccounts()
+    if not accts:
+        raise RuntimeError("no managed accounts returned by IB")
+    return accts[0]
+
+
+def _account_values() -> dict[str, float]:
+    """NetLiquidation, TotalCashValue, BuyingPower for the default account."""
+    rows = _ib.accountSummary(_account())
+    out: dict[str, float] = {}
+    for r in rows:
+        try:
+            out[r.tag] = float(r.value)
+        except (ValueError, TypeError):
+            pass
+    return out
 
 
 def _last_price(symbol: str) -> float:
+    """Reference price via yfinance — avoids IB market-data subscription
+    coupling so the agent still gets sensible prices on paper accounts that
+    only subscribe to the free bundle."""
     fi = yf.Ticker(symbol).fast_info
     return float(fi.get("lastPrice") or fi.get("previousClose") or 0.0)
 
 
-def _nav() -> float:
-    pos_value = sum(p["qty"] * _last_price(s) for s, p in _STATE["positions"].items())
-    return _STATE["cash"] + pos_value
+def _starting_nav(con: sqlite3.Connection, current_net_liq: float) -> float:
+    """Anchor for since-inception P&L. Returns first-ever nav_snapshot row.
+    If the table is empty, writes an opening snapshot at current_net_liq."""
+    row = con.execute(
+        "SELECT net_liq FROM nav_snapshot ORDER BY ts ASC LIMIT 1"
+    ).fetchone()
+    if row:
+        return float(row[0])
+    con.execute(
+        "INSERT INTO nav_snapshot(ts, net_liq, cash, buying_power,"
+        " day_pnl, unrealized, realized_ytd) VALUES (?,?,?,?,?,?,?)",
+        (_now(), current_net_liq, current_net_liq, current_net_liq, 0.0, 0.0, 0.0),
+    )
+    return current_net_liq
 
 
-def _position_value(symbol: str) -> float:
-    p = _STATE["positions"].get(symbol)
-    return p["qty"] * _last_price(symbol) if p else 0.0
+def _ib_positions() -> list[dict]:
+    _ensure_connected()
+    out: list[dict] = []
+    for pos in _ib.positions():
+        if pos.position == 0:
+            continue
+        sym = pos.contract.symbol
+        qty = int(pos.position)
+        avg = float(pos.avgCost)
+        mkt = _last_price(sym)
+        out.append({
+            "symbol": sym,
+            "qty": qty,
+            "avg_cost": round(avg, 2),
+            "mkt_price": round(mkt, 2),
+            "unrealized": round((mkt - avg) * qty, 2),
+        })
+    return out
 
 
-def _day_pnl_pct() -> float:
-    sn = _STATE["starting_nav"] or _STARTING_NAV
-    return (_nav() - sn) / sn
-
-
-def _snapshot_to_db(con: sqlite3.Connection) -> None:
+def _snapshot_to_db(con: sqlite3.Connection, av: dict[str, float],
+                    positions: list[dict]) -> None:
     ts = _now()
-    nav = _nav()
-    # nav_snapshot
+    net_liq = av.get("NetLiquidation", 0.0)
+    cash = av.get("TotalCashValue", 0.0)
+    bp = av.get("BuyingPower", cash)
+    starting = _starting_nav(con, net_liq)
+    day_pnl = (net_liq - starting) / starting if starting else 0.0
     con.execute(
         "INSERT OR REPLACE INTO nav_snapshot(ts, net_liq, cash, buying_power,"
         " day_pnl, unrealized, realized_ytd) VALUES (?,?,?,?,?,?,?)",
-        (ts, nav, _STATE["cash"], _STATE["cash"], _day_pnl_pct(), None, None),
+        (ts, net_liq, cash, bp, day_pnl, None, None),
     )
-    # positions_snapshot — one row per current position
-    for sym, p in _STATE["positions"].items():
-        mkt = _last_price(sym)
+    for p in positions:
         con.execute(
             "INSERT OR REPLACE INTO positions_snapshot(ts, symbol, qty, avg_cost,"
             " mkt_price, unrealized) VALUES (?,?,?,?,?,?)",
-            (ts, sym, p["qty"], p["avg_cost"], mkt, (mkt - p["avg_cost"]) * p["qty"]),
+            (ts, p["symbol"], p["qty"], p["avg_cost"], p["mkt_price"], p["unrealized"]),
         )
-
-
-def _record_order_and_fill(con: sqlite3.Connection, order: dict) -> None:
-    con.execute(
-        "INSERT INTO orders(ts_submitted, ib_order_id, symbol, side, qty,"
-        " order_type, limit_price, status) VALUES (?,?,?,?,?,?,?,?)",
-        (order["ts"], order["order_id"], order["symbol"], order["side"],
-         order["qty"], order["order_type"], order["limit_price"], order["status"]),
-    )
-    if order["status"] == "Filled":
-        con.execute(
-            "INSERT INTO fills(ts, ib_order_id, symbol, side, qty, price, commission)"
-            " VALUES (?,?,?,?,?,?,?)",
-            (order["ts"], order["order_id"], order["symbol"], order["side"],
-             order["qty"], order["avg_fill_price"], 0.0),
-        )
-
-
-_load_state()
 
 
 @tool
 def get_account_summary() -> dict:
-    """Return cash, net liquidation value, buying power, and day P&L pct."""
+    """Return cash, net liquidation value, buying power, and since-inception P&L pct."""
+    _ensure_connected()
+    av = _account_values()
+    net_liq = av.get("NetLiquidation", 0.0)
+    cash = av.get("TotalCashValue", 0.0)
+    with _conn() as con:
+        starting = _starting_nav(con, net_liq)
+    day_pnl = (net_liq - starting) / starting if starting else 0.0
     return {
-        "net_liq": round(_nav(), 2),
-        "cash": round(_STATE["cash"], 2),
-        "buying_power": round(_STATE["cash"], 2),
-        "day_pnl_pct": round(_day_pnl_pct(), 4),
-        "starting_nav": _STATE["starting_nav"],
+        "net_liq": round(net_liq, 2),
+        "cash": round(cash, 2),
+        "buying_power": round(av.get("BuyingPower", cash), 2),
+        "day_pnl_pct": round(day_pnl, 4),
+        "starting_nav": round(starting, 2),
     }
 
 
 @tool
 def get_positions() -> list[dict]:
     """List open positions with avg cost, current mkt price, and unrealized P&L."""
-    out = []
-    for sym, p in _STATE["positions"].items():
-        mkt = _last_price(sym)
-        out.append({
-            "symbol": sym,
-            "qty": p["qty"],
-            "avg_cost": round(p["avg_cost"], 2),
-            "mkt_price": round(mkt, 2),
-            "unrealized": round((mkt - p["avg_cost"]) * p["qty"], 2),
-        })
-    return out
+    return _ib_positions()
 
 
 @tool
@@ -175,70 +171,104 @@ def place_order(
     limit_price: float | None = None,
 ) -> dict:
     """Place a paper order. side='BUY'|'SELL'. order_type='MKT'|'LMT'.
-    Enforces allowlist, position/order caps, cash floor, and daily-loss kill."""
+    Enforces allowlist, position/order caps, cash floor, daily-loss kill."""
+    if _READONLY:
+        return {"error": "broker is read-only; set IBKR_READONLY=0 in .env to enable trading"}
+
+    _ensure_connected()
+    av = _account_values()
+    net_liq = av.get("NetLiquidation", 0.0)
+    cash = av.get("TotalCashValue", 0.0)
+    with _conn() as con:
+        starting = _starting_nav(con, net_liq)
+    day_pnl_pct = (net_liq - starting) / starting if starting else 0.0
+
+    held_qty = 0
+    cur_val = 0.0
+    for p in _ib_positions():
+        if p["symbol"] == symbol:
+            held_qty = p["qty"]
+            cur_val = p["qty"] * p["mkt_price"]
+            break
+
     est_price = limit_price if order_type == "LMT" and limit_price else _last_price(symbol)
+
     err = validate_order(
-        symbol=symbol,
-        side=side,
-        qty=quantity,
-        order_type=order_type,
-        limit_price=limit_price,
-        nav=_nav(),
-        cash=_STATE["cash"],
-        current_position_value=_position_value(symbol),
-        estimated_fill_price=est_price,
-        day_pnl_pct=_day_pnl_pct(),
+        symbol=symbol, side=side, qty=quantity, order_type=order_type,
+        limit_price=limit_price, nav=net_liq, cash=cash,
+        current_position_value=cur_val, estimated_fill_price=est_price,
+        day_pnl_pct=day_pnl_pct,
     )
     if err:
         return {"error": err}
+    if side == "SELL" and held_qty < quantity:
+        return {"error": "long-only: cannot sell more than held"}
 
-    fill_price = est_price
-    order_id = _STATE["next_order_id"]
-    _STATE["next_order_id"] += 1
+    contract = Stock(symbol, "SMART", "USD")
+    qualified = _ib.qualifyContracts(contract)
+    if not qualified:
+        return {"error": f"could not qualify contract for {symbol}"}
 
-    if side == "BUY":
-        _STATE["cash"] -= quantity * fill_price
-        pos = _STATE["positions"].setdefault(symbol, {"qty": 0, "avg_cost": 0.0})
-        new_qty = pos["qty"] + quantity
-        pos["avg_cost"] = (pos["avg_cost"] * pos["qty"] + fill_price * quantity) / new_qty
-        pos["qty"] = new_qty
-    else:  # SELL
-        pos = _STATE["positions"].get(symbol)
-        if not pos or pos["qty"] < quantity:
-            return {"error": "long-only: cannot sell more than held"}
-        _STATE["cash"] += quantity * fill_price
-        pos["qty"] -= quantity
-        if pos["qty"] == 0:
-            del _STATE["positions"][symbol]
+    if order_type == "LMT":
+        order = LimitOrder(side, quantity, limit_price)
+    else:
+        order = MarketOrder(side, quantity)
 
-    order = {
-        "order_id": order_id,
+    trade = _ib.placeOrder(contract, order)
+    deadline = dt.datetime.utcnow() + dt.timedelta(seconds=_FILL_TIMEOUT)
+    while not trade.isDone() and dt.datetime.utcnow() < deadline:
+        _ib.waitOnUpdate(timeout=1.0)
+
+    status = trade.orderStatus.status
+    avg_fill = float(trade.orderStatus.avgFillPrice or 0.0)
+    filled_qty = int(trade.orderStatus.filled or 0)
+    ib_oid = trade.order.orderId
+
+    result = {
+        "order_id": ib_oid,
         "ts": _now(),
         "symbol": symbol,
         "side": side,
         "qty": quantity,
         "order_type": order_type,
         "limit_price": limit_price,
-        "status": "Filled",
-        "avg_fill_price": round(fill_price, 4),
+        "status": status,
+        "avg_fill_price": round(avg_fill, 4) if avg_fill else None,
+        "filled_qty": filled_qty,
     }
     with _conn() as con:
-        _record_order_and_fill(con, order)
-        _snapshot_to_db(con)
-    return order
+        con.execute(
+            "INSERT INTO orders(ts_submitted, ib_order_id, symbol, side, qty,"
+            " order_type, limit_price, status) VALUES (?,?,?,?,?,?,?,?)",
+            (result["ts"], ib_oid, symbol, side, quantity, order_type, limit_price, status),
+        )
+        for f in trade.fills:
+            ts = f.time.isoformat() if f.time else _now()
+            commission = float(f.commissionReport.commission) if f.commissionReport else 0.0
+            con.execute(
+                "INSERT INTO fills(ts, ib_order_id, symbol, side, qty, price, commission)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (ts, ib_oid, symbol, side, int(f.execution.shares),
+                 float(f.execution.price), commission),
+            )
+        _snapshot_to_db(con, _account_values(), _ib_positions())
+    return result
 
 
 @tool
 def cancel_order(order_id: int) -> dict:
-    """Cancel a working order. (Fake broker fills instantly, so this is mostly a no-op.)"""
-    with _conn() as con:
-        cur = con.execute(
-            "UPDATE orders SET status='Cancelled' WHERE ib_order_id=? AND status!='Filled'",
-            (order_id,),
-        )
-        if cur.rowcount:
+    """Cancel a working order by IB order id."""
+    _ensure_connected()
+    for trade in _ib.trades():
+        if trade.order.orderId == order_id and not trade.isDone():
+            _ib.cancelOrder(trade.order)
+            with _conn() as con:
+                con.execute(
+                    "UPDATE orders SET status='Cancelled' WHERE ib_order_id=?",
+                    (order_id,),
+                )
             return {"cancelled": order_id}
-    return {"error": "order not found or already filled"}
+    return {"error": "order not found or already done"}
 
 
 IBKR_TOOLS = [get_account_summary, get_positions, place_order, cancel_order]

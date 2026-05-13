@@ -1,11 +1,20 @@
 """Build the DeepAgents agent: Kimi (ChatMoonshot) + SKILL.md folders +
-market-data/IBKR/journal tools + SqliteSaver checkpointer."""
+market-data/IBKR/journal tools + SqliteSaver checkpointer.
+
+Also exposes `step_once(agent, user_msg, tick_key)` — a generator that yields
+typed events ({"kind": "ai_text"|"tool_call"|"tool_result", ...}) so the
+one-shot script and the Streamlit UI share the same stream-handling logic.
+"""
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 import sqlite3
+import uuid
 from pathlib import Path
+from typing import Iterator
+from zoneinfo import ZoneInfo
 
 from deepagents import create_deep_agent
 from deepagents.backends.filesystem import FilesystemBackend
@@ -14,10 +23,12 @@ from dotenv import load_dotenv
 from langchain_moonshot import ChatMoonshot
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from agent.system_prompts import TRADER_SYSTEM
+from agent.system_prompts import TRADER_SYSTEM, make_tick_prompt
 from tools.ibkr import IBKR_TOOLS
 from tools.journal import JOURNAL_TOOLS
 from tools.market_data import MARKET_DATA_TOOLS
+
+ET = ZoneInfo("America/New_York")
 
 load_dotenv()
 
@@ -64,3 +75,72 @@ def build_agent(model: str = "kimi-k2.6", with_checkpointer: bool = True):
         checkpointer=checkpointer,
     )
     return agent
+
+
+def market_session(now_et: dt.datetime) -> str:
+    if now_et.weekday() >= 5:
+        return "closed"
+    hm = now_et.hour * 60 + now_et.minute
+    if hm < 4 * 60:
+        return "closed"
+    if hm < 9 * 60 + 30:
+        return "pre"
+    if hm < 16 * 60:
+        return "regular"
+    if hm < 20 * 60:
+        return "post"
+    return "closed"
+
+
+def build_tick_inputs(now_et: dt.datetime | None = None) -> tuple[str, str]:
+    """Return (tick_key, user_msg) for one tick."""
+    now_et = now_et or dt.datetime.now(ET)
+    session = market_session(now_et)
+    last_td = (now_et.date() - dt.timedelta(days=1)).isoformat()
+    user_msg = make_tick_prompt(now_et.strftime("%Y-%m-%d %H:%M %Z"), session, last_td)
+    tick_key = now_et.strftime("%Y%m%d-%H%M") + "-" + uuid.uuid4().hex[:6]
+    return tick_key, user_msg
+
+
+def step_once(agent, user_msg: str, tick_key: str) -> Iterator[dict]:
+    """Stream a single tick. Yields events:
+      {"kind": "ai_text", "content": str}        # streamed text chunk
+      {"kind": "tool_call", "name": str, "args": dict}
+      {"kind": "tool_result", "name": str, "content": Any}
+    """
+    config = {"configurable": {"thread_id": tick_key}}
+    for mode, payload in agent.stream(
+        {"messages": [{"role": "user", "content": user_msg}]},
+        stream_mode=["updates", "messages"],
+        config=config,
+    ):
+        if mode == "messages":
+            msg, _meta = payload
+            if msg.type == "AIMessageChunk" and msg.content:
+                # Kimi returns plain strings; defensive list-handling kept
+                # so a future model that emits content blocks still works.
+                if isinstance(msg.content, list):
+                    for block in msg.content:
+                        text = block.get("text", "") if isinstance(block, dict) else ""
+                        if text:
+                            yield {"kind": "ai_text", "content": text}
+                else:
+                    yield {"kind": "ai_text", "content": msg.content}
+        elif mode == "updates":
+            for _node, state in payload.items():
+                if not isinstance(state, dict):
+                    continue
+                for m in state.get("messages", []) or []:
+                    if getattr(m, "type", None) == "ai":
+                        for tc in getattr(m, "tool_calls", []) or []:
+                            yield {
+                                "kind": "tool_call",
+                                "name": tc.get("name"),
+                                "args": tc.get("args"),
+                            }
+                    elif getattr(m, "type", None) == "tool":
+                        yield {
+                            "kind": "tool_result",
+                            "name": m.name,
+                            "content": m.content,
+                        }
