@@ -40,6 +40,7 @@ LOG_FILE = DATA_DIR / "daemon.log"
 
 TICK_MINUTES: list[tuple[int, int]] = [(9, 35), (12, 0), (15, 45)]
 POLL_SECONDS = 5
+TICK_TIMEOUT_SECONDS = 600
 
 log = logging.getLogger("daemon")
 _stop = False
@@ -69,6 +70,7 @@ def _handle_signal(signum, _frame) -> None:
 def _run_tick(agent, source: str) -> None:
     tick_key, user_msg = build_tick_inputs()
     log.info("Tick start source=%s tick_key=%s", source, tick_key)
+    deadline = time.monotonic() + TICK_TIMEOUT_SECONDS
     try:
         for ev in step_once(agent, user_msg, tick_key):
             try:
@@ -76,6 +78,12 @@ def _run_tick(agent, source: str) -> None:
             except Exception:
                 payload = str(ev)[:2000]
             log.info("  ev %s", payload)
+            if time.monotonic() > deadline:
+                log.error(
+                    "Tick exceeded %ss budget, abandoning tick_key=%s",
+                    TICK_TIMEOUT_SECONDS, tick_key,
+                )
+                return
         log.info("Tick done tick_key=%s", tick_key)
     except Exception as e:
         log.exception("Tick failed tick_key=%s: %s", tick_key, e)

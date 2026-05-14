@@ -16,7 +16,15 @@ import logging
 import sqlite3
 from pathlib import Path
 
-from tools.ibkr import _account_values, _conn, _ensure_connected, _ib, _ib_positions, _snapshot_to_db
+from tools.ibkr import (
+    _account_values_async,
+    _conn,
+    _ensure_connected_async,
+    _ib,
+    _ib_positions_async,
+    _run_on_ib,
+    _snapshot_to_db,
+)
 
 log = logging.getLogger(__name__)
 
@@ -45,8 +53,8 @@ def _existing_fill_exec_ids(con: sqlite3.Connection) -> set[str]:
 
 def reconcile_at_boot() -> dict:
     """Run before the first tick. Returns a small summary dict."""
-    _ensure_connected()
-    ib_pos = _ib_positions()
+    _run_on_ib(_ensure_connected_async())
+    ib_pos = _run_on_ib(_ib_positions_async())
     ib_map = {p["symbol"]: p["qty"] for p in ib_pos}
 
     with _conn() as con:
@@ -55,7 +63,7 @@ def reconcile_at_boot() -> dict:
         mismatch = ib_map != db_map
         if mismatch:
             log.warning("Position mismatch IB=%s vs DB=%s", ib_map, db_map)
-            _snapshot_to_db(con, _account_values(), ib_pos)
+            _snapshot_to_db(con, _run_on_ib(_account_values_async()), ib_pos)
             con.execute(
                 "INSERT INTO decisions(ts, tick_key, summary, full_reasoning,"
                 " skills_used, action, tickers) VALUES (?,?,?,?,?,?,?)",

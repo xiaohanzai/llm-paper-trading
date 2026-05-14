@@ -11,6 +11,7 @@ Connection settings come from .env:
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import os
 import sqlite3
@@ -19,16 +20,12 @@ from pathlib import Path
 
 import yfinance as yf
 from dotenv import load_dotenv
-from ib_async import IB, LimitOrder, MarketOrder, Stock, util
+from ib_async import IB, LimitOrder, MarketOrder, Stock
 from langchain_core.tools import tool
 
 from .guardrails import validate_order
 
 load_dotenv()
-
-# Enables nest_asyncio so sync .connect / .placeOrder calls work inside
-# scripts and Streamlit (both already have a running loop in some contexts).
-util.startLoop()
 
 _DB_PATH = Path(__file__).resolve().parents[1] / "data" / "trader.db"
 _HOST = os.environ.get("IBKR_HOST", "127.0.0.1")
@@ -36,14 +33,37 @@ _PORT = int(os.environ.get("IBKR_PORT", "7497"))
 _CLIENT_ID = int(os.environ.get("IBKR_CLIENT_ID", "13"))
 _READONLY = os.environ.get("IBKR_READONLY", "1") not in ("0", "false", "False", "")
 _FILL_TIMEOUT = float(os.environ.get("IBKR_FILL_TIMEOUT", "30"))
+_IB_CALL_TIMEOUT = float(os.environ.get("IBKR_CALL_TIMEOUT", "60"))
 
+# All IB I/O runs on a single dedicated thread that owns its own asyncio
+# loop. ib_async registers the IB socket reader on whatever loop first calls
+# connect(); if subsequent calls come from a different thread (which they
+# do under LangGraph's parallel ToolNode), their responses are delivered to
+# a loop that isn't running and they hang forever. Pinning everything to
+# one loop fixes that. The `_ib_lock` still serializes higher-level state
+# (e.g. don't let two ticks both call place_order at the same instant), but
+# loop affinity is what actually unblocks the parallel dispatch case.
 _ib = IB()
-# LangGraph dispatches tool calls in parallel; without this lock two threads
-# can both see _ib.isConnected()==False and both call connect(), at which
-# point IB rejects the second with "clientId already in use" and tears down
-# both sockets. The lock is also held around tool I/O so we never have two
-# threads driving the same ib_async event loop concurrently.
 _ib_lock = threading.RLock()
+_ib_loop = asyncio.new_event_loop()
+_ib_thread = threading.Thread(
+    target=lambda: (asyncio.set_event_loop(_ib_loop), _ib_loop.run_forever()),
+    name="ib-loop",
+    daemon=True,
+)
+_ib_thread.start()
+
+
+def _run_on_ib(coro, timeout: float | None = None):
+    """Submit coro to the dedicated IB loop and block for the result.
+    Raises concurrent.futures.TimeoutError if it doesn't return in time."""
+    fut = asyncio.run_coroutine_threadsafe(coro, _ib_loop)
+    return fut.result(timeout=timeout if timeout is not None else _IB_CALL_TIMEOUT)
+
+
+async def _ensure_connected_async() -> None:
+    if not _ib.isConnected():
+        await _ib.connectAsync(_HOST, _PORT, clientId=_CLIENT_ID, readonly=_READONLY)
 
 
 def _conn():
@@ -54,23 +74,18 @@ def _now() -> str:
     return dt.datetime.utcnow().isoformat() + "Z"
 
 
-def _ensure_connected() -> None:
-    with _ib_lock:
-        if not _ib.isConnected():
-            _ib.connect(_HOST, _PORT, clientId=_CLIENT_ID, readonly=_READONLY)
-
-
-def _account() -> str:
-    _ensure_connected()
+async def _account_async() -> str:
+    await _ensure_connected_async()
     accts = _ib.managedAccounts()
     if not accts:
         raise RuntimeError("no managed accounts returned by IB")
     return accts[0]
 
 
-def _account_values() -> dict[str, float]:
+async def _account_values_async() -> dict[str, float]:
     """NetLiquidation, TotalCashValue, BuyingPower for the default account."""
-    rows = _ib.accountSummary(_account())
+    acct = await _account_async()
+    rows = await _ib.accountSummaryAsync(acct)
     out: dict[str, float] = {}
     for r in rows:
         try:
@@ -104,8 +119,9 @@ def _starting_nav(con: sqlite3.Connection, current_net_liq: float) -> float:
     return current_net_liq
 
 
-def _ib_positions() -> list[dict]:
-    _ensure_connected()
+async def _ib_positions_async() -> list[dict]:
+    await _ensure_connected_async()
+    await _ib.reqPositionsAsync()
     out: list[dict] = []
     for pos in _ib.positions():
         if pos.position == 0:
@@ -149,8 +165,10 @@ def _snapshot_to_db(con: sqlite3.Connection, av: dict[str, float],
 def get_account_summary() -> dict:
     """Return cash, net liquidation value, buying power, and since-inception P&L pct."""
     with _ib_lock:
-        _ensure_connected()
-        av = _account_values()
+        try:
+            av = _run_on_ib(_account_values_async())
+        except Exception as e:
+            return {"error": f"ib call failed: {e!r}"}
         net_liq = av.get("NetLiquidation", 0.0)
         cash = av.get("TotalCashValue", 0.0)
         with _conn() as con:
@@ -169,7 +187,10 @@ def get_account_summary() -> dict:
 def get_positions() -> list[dict]:
     """List open positions with avg cost, current mkt price, and unrealized P&L."""
     with _ib_lock:
-        return _ib_positions()
+        try:
+            return _run_on_ib(_ib_positions_async())
+        except Exception as e:
+            return [{"error": f"ib call failed: {e!r}"}]
 
 
 @tool
@@ -186,21 +207,28 @@ def place_order(
         return {"error": "broker is read-only; set IBKR_READONLY=0 in .env to enable trading"}
 
     with _ib_lock:
-        return _place_order_locked(symbol, side, quantity, order_type, limit_price)
+        try:
+            return _run_on_ib(
+                _place_order_async(symbol, side, quantity, order_type, limit_price),
+                timeout=_IB_CALL_TIMEOUT + _FILL_TIMEOUT,
+            )
+        except Exception as e:
+            return {"error": f"ib call failed: {e!r}"}
 
 
-def _place_order_locked(symbol, side, quantity, order_type, limit_price):
-    _ensure_connected()
-    av = _account_values()
+async def _place_order_async(symbol, side, quantity, order_type, limit_price):
+    await _ensure_connected_async()
+    av = await _account_values_async()
     net_liq = av.get("NetLiquidation", 0.0)
     cash = av.get("TotalCashValue", 0.0)
     with _conn() as con:
         starting = _starting_nav(con, net_liq)
     day_pnl_pct = (net_liq - starting) / starting if starting else 0.0
 
+    positions = await _ib_positions_async()
     held_qty = 0
     cur_val = 0.0
-    for p in _ib_positions():
+    for p in positions:
         if p["symbol"] == symbol:
             held_qty = p["qty"]
             cur_val = p["qty"] * p["mkt_price"]
@@ -220,7 +248,7 @@ def _place_order_locked(symbol, side, quantity, order_type, limit_price):
         return {"error": "long-only: cannot sell more than held"}
 
     contract = Stock(symbol, "SMART", "USD")
-    qualified = _ib.qualifyContracts(contract)
+    qualified = await _ib.qualifyContractsAsync(contract)
     if not qualified:
         return {"error": f"could not qualify contract for {symbol}"}
 
@@ -230,9 +258,9 @@ def _place_order_locked(symbol, side, quantity, order_type, limit_price):
         order = MarketOrder(side, quantity)
 
     trade = _ib.placeOrder(contract, order)
-    deadline = dt.datetime.utcnow() + dt.timedelta(seconds=_FILL_TIMEOUT)
-    while not trade.isDone() and dt.datetime.utcnow() < deadline:
-        _ib.waitOnUpdate(timeout=1.0)
+    deadline = asyncio.get_event_loop().time() + _FILL_TIMEOUT
+    while not trade.isDone() and asyncio.get_event_loop().time() < deadline:
+        await asyncio.sleep(0.5)
 
     status = trade.orderStatus.status
     avg_fill = float(trade.orderStatus.avgFillPrice or 0.0)
@@ -266,7 +294,9 @@ def _place_order_locked(symbol, side, quantity, order_type, limit_price):
                 (ts, ib_oid, symbol, side, int(f.execution.shares),
                  float(f.execution.price), commission),
             )
-        _snapshot_to_db(con, _account_values(), _ib_positions())
+        av_after = await _account_values_async()
+        positions_after = await _ib_positions_async()
+        _snapshot_to_db(con, av_after, positions_after)
     return result
 
 
@@ -274,17 +304,24 @@ def _place_order_locked(symbol, side, quantity, order_type, limit_price):
 def cancel_order(order_id: int) -> dict:
     """Cancel a working order by IB order id."""
     with _ib_lock:
-        _ensure_connected()
-        for trade in _ib.trades():
-            if trade.order.orderId == order_id and not trade.isDone():
-                _ib.cancelOrder(trade.order)
-                with _conn() as con:
-                    con.execute(
-                        "UPDATE orders SET status='Cancelled' WHERE ib_order_id=?",
-                        (order_id,),
-                    )
-                return {"cancelled": order_id}
-        return {"error": "order not found or already done"}
+        try:
+            return _run_on_ib(_cancel_order_async(order_id))
+        except Exception as e:
+            return {"error": f"ib call failed: {e!r}"}
+
+
+async def _cancel_order_async(order_id: int) -> dict:
+    await _ensure_connected_async()
+    for trade in _ib.trades():
+        if trade.order.orderId == order_id and not trade.isDone():
+            _ib.cancelOrder(trade.order)
+            with _conn() as con:
+                con.execute(
+                    "UPDATE orders SET status='Cancelled' WHERE ib_order_id=?",
+                    (order_id,),
+                )
+            return {"cancelled": order_id}
+    return {"error": "order not found or already done"}
 
 
 IBKR_TOOLS = [get_account_summary, get_positions, place_order, cancel_order]

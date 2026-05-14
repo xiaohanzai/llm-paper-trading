@@ -218,11 +218,13 @@ long-running daemon owning the IB socket:
 
 ### What's NOT yet built
 
-- **First real fill captured in the journal.** As of session 4 end, the
-  daemon ticks but no orders have actually filled — testing has been after
-  hours and the soft "no after-hours" rule in the system prompt keeps Kimi
-  conservative. Should resolve on the first scheduled tick during regular
-  hours (09:35 ET weekday).
+- **First real fill captured in the journal.** Through session 5 the
+  daemon ticks cleanly end-to-end but no orders have actually filled —
+  the early hang (now fixed) blocked session 4's after-hours testing,
+  and the soft "no after-hours" rule keeps Kimi conservative outside
+  regular hours. Should resolve on the first scheduled tick during
+  regular hours (09:35 ET weekday) with `IBKR_READONLY=0` and TWS
+  Read-Only API unchecked (both already configured).
 - **xlsx skill** — intentionally dropped from v1.
 
 ### Session 3 additions
@@ -265,6 +267,43 @@ long-running daemon owning the IB socket:
 - **Plist now loaded** via `daemon_start.sh`. The daemon is the canonical
   way to tick; `python -m agent.daemon` by hand is a debugging affordance.
 
+### Session 5 additions
+
+- **Dedicated IB asyncio loop thread.** Session 4's `_ib_lock` serialized
+  Python-level access but didn't fix a deeper concurrency bug: the daemon's
+  first parallel-tool tick wedged forever after the LLM dispatched 3 tool
+  calls. Diagnosed via `sample 82701`: the journal call returned in ms,
+  both IB calls (`get_account_summary`, `get_positions`) hung indefinitely
+  with the daemon process at <2s CPU time over 17 hours. Root cause:
+  `ib_async`'s sync wrappers call `loop.run_until_complete()` on whichever
+  thread invokes them; the IB socket reader is registered on the thread
+  that first called `connect()`; subsequent calls from a *different*
+  worker thread (LangGraph's ToolNode dispatches in parallel) send the
+  request but the response is delivered to a loop that isn't running →
+  hang. **Fix**: `tools/ibkr.py` now starts a single `_ib_loop` running on
+  a dedicated `_ib_thread`. All four IB tools call `_run_on_ib(coro,
+  timeout=...)` which uses `asyncio.run_coroutine_threadsafe`. Sync
+  ib_async helpers replaced with the async equivalents (`connectAsync`,
+  `accountSummaryAsync`, `reqPositionsAsync`, `qualifyContractsAsync`).
+  Each tool wrapper catches exceptions and returns `{"error": ...}` so a
+  future hang surfaces as a tool error rather than wedging the daemon.
+  `_ib_lock` kept (still useful for higher-level "don't let two ticks
+  race") but it's no longer load-bearing for the parallel-dispatch case.
+- **`IBKR_CALL_TIMEOUT` env var** (default 60s) caps how long any single
+  IB call can block before `Future.result()` raises `TimeoutError` and
+  the tool returns an error.
+- **Per-tick budget in the daemon** (`TICK_TIMEOUT_SECONDS = 600`) checked
+  between events in `_run_tick`. Belt-and-suspenders behind the per-call
+  timeout — if anything else hangs the loop will at least bail after 10
+  minutes instead of the daemon needing a manual restart.
+- **`agent/reconcile.py` migrated** to use `_run_on_ib(_ensure_connected_async())`
+  and the async helpers — boot reconciliation now goes through the same
+  loop-thread path as everything else.
+- **Verified**: parallel test (4 IB calls from a `ThreadPoolExecutor`)
+  returns immediately; full daemon tick (`20260514-1648-3b14e7`) ran
+  end-to-end in ~49s, with the 3 parallel tool calls all completing
+  inside 40ms.
+
 ### Known gotchas / non-obvious decisions
 
 1. **`kimi-k2.6` rejects any temperature != 1.** `build_model` only passes
@@ -298,10 +337,12 @@ long-running daemon owning the IB socket:
    `load_dotenv()` once). After editing `.env` you must restart any
    long-lived process (Streamlit, REPL). Toggling Read-Only in TWS does NOT
    affect the env flag — they're independent layers.
-10. **`util.startLoop()` at module load** in `tools/ibkr.py` patches the
-    asyncio loop with `nest_asyncio` so `ib_async`'s sync wrappers work
-    inside Streamlit (which already has a running loop). Without it,
-    `_ib.connect()` raises `RuntimeError: This event loop is already running`.
+10. **`util.startLoop()` is gone** as of session 5 — `tools/ibkr.py` no
+    longer monkey-patches the asyncio loop. All IB I/O now runs on its
+    own dedicated thread/loop (see Session 5 additions). If you ever see
+    `RuntimeError: This event loop is already running` from ib_async, it
+    means something is calling sync ib_async methods directly instead of
+    going through `_run_on_ib(...)`.
 11. **`starting_nav` carries over between brokers.** The fake broker seeds a
     $100k row; switching to real IB without `scripts/reset_broker.py --all`
     leaves the $100k anchor, so day_pnl_pct on the $1M IB account would
@@ -327,22 +368,29 @@ long-running daemon owning the IB socket:
     *before* running the tick, so a crash mid-tick doesn't loop forever.
     Trade-off: if the daemon dies between unlink and tick-start, the click
     is lost — re-click the UI button.
-16. **`util.startLoop()` is still imported in `tools/ibkr.py`** and runs at
-    module load. In the daemon process this is fine (no other asyncio loop
-    is running yet), but it's why we *must* keep `tools/ibkr` import inside
-    the daemon module rather than refactoring connection setup into the
-    main loop.
+16. **`tools/ibkr.py` import has side effects** — at module load it spins
+    up `_ib_thread` (a daemon thread running `_ib_loop.run_forever()`).
+    The thread is harmless if you never call an IB tool, but it does mean
+    importing `tools.ibkr` is not free and not lazy. The `IBKR_CLIENT_ID`
+    env var is still read at import time, so anything that wants to
+    override it (e.g. `agent/daemon.py`) must `os.environ[...] = ...`
+    *before* importing `tools.ibkr`.
 17. **Orphan Python procs hold clientId 11.** A `kill -9` mid-tick (or a
     terminal that goes away while the daemon is foregrounded) can leave a
     Python child still holding the IB socket. The next launchctl-spawned
     daemon then can't grab clientId 11. `./scripts/kill_all.sh` reports
     ESTABLISHED sockets on :7497 — if a row mentions `python`, kill that
     pid manually.
-18. **LangGraph tools run in parallel** by default. Any new tool that
-    touches shared state (DB, network singletons) must be thread-safe.
-    `tools/ibkr.py` uses an RLock; `tools/journal.py` and `tools/market_data.py`
-    are fine because each call opens its own `sqlite3.connect(...)` / HTTP
-    session.
+18. **LangGraph tools run in parallel by default — and on worker threads,
+    not the main thread.** Any new tool that touches shared state must be
+    thread-safe. For pure-Python state, an RLock is enough; for anything
+    that owns an asyncio loop or a long-lived socket (like `ib_async`),
+    a lock is NOT enough — you also need loop affinity, because the
+    response-delivery thread must be the thread running the loop.
+    `tools/ibkr.py` solves this with a dedicated loop thread + 
+    `asyncio.run_coroutine_threadsafe`. `tools/journal.py` and
+    `tools/market_data.py` need neither because each call opens its own
+    `sqlite3.connect(...)` / HTTP session.
 
 ### To resume — next session
 
