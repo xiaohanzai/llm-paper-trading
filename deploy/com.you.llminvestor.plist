@@ -6,8 +6,9 @@
   Status:  launchctl list | grep llminvestor
 
   Run the daemon by hand (python -m agent.daemon) and confirm a clean tick
-  before loading this plist. caffeinate -i prevents idle sleep; the Mac can
-  still display-sleep. Clamshell mode or Amphetamine handle the rest.
+  before loading this plist. caffeinate -s prevents idle sleep ONLY when on
+  AC power — on battery the Mac sleeps normally and scheduled ticks during
+  sleep are skipped. Clamshell mode or Amphetamine handle the rest.
 -->
 <plist version="1.0">
 <dict>
@@ -17,7 +18,7 @@
     <key>ProgramArguments</key>
     <array>
         <string>/usr/bin/caffeinate</string>
-        <string>-i</string>
+        <string>-s</string>
         <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading/.venv/bin/python</string>
         <string>-m</string>
         <string>agent.daemon</string>
