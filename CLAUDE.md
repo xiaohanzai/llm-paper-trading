@@ -218,14 +218,9 @@ long-running daemon owning the IB socket:
 
 ### What's NOT yet built
 
-- **First real fill captured in the journal.** Through session 5 the
-  daemon ticks cleanly end-to-end but no orders have actually filled —
-  the early hang (now fixed) blocked session 4's after-hours testing,
-  and the soft "no after-hours" rule keeps Kimi conservative outside
-  regular hours. Should resolve on the first scheduled tick during
-  regular hours (09:35 ET weekday) with `IBKR_READONLY=0` and TWS
-  Read-Only API unchecked (both already configured).
 - **xlsx skill** — intentionally dropped from v1.
+- **Phase 2: closed learning loop** — agent doesn't yet revisit past
+  decisions against their outcomes. See "Phase 2 plan" at the bottom.
 
 ### Session 3 additions
 
@@ -303,6 +298,63 @@ long-running daemon owning the IB socket:
   returns immediately; full daemon tick (`20260514-1648-3b14e7`) ran
   end-to-end in ~49s, with the 3 parallel tool calls all completing
   inside 40ms.
+
+### Session 6 additions
+
+- **First real fill landed.** 2026-05-14 MSFT BUY 122 @ LMT 409.5
+  filled at 407.79 (~$209 inside the limit). Journal, `orders`,
+  `fills`, `positions_snapshot`, and `nav_snapshot` all consistent;
+  verified against TWS.
+- **`tick_key` injection bug fixed** (`tools/journal.py`). Pre-fix the
+  LLM was passing `tick_key="oneshot"` literal in `write_decision` args
+  because the tool's default was `"oneshot"` and recent journal rows
+  it saw via `read_recent_decisions` reinforced the pattern. Result:
+  *every* daemon-scheduled tick's journal row was mis-attributed to
+  oneshot, breaking decision→tick traceability. Fix: removed `tick_key`
+  from the LLM-facing signature, added `config: RunnableConfig = None`
+  (auto-hidden from the schema), read from `config["configurable"]["thread_id"]`.
+  `step_once` already sets `thread_id=tick_key`, so the runtime carries
+  the right value through. Future journal rows attribute correctly.
+- **IB `reqPnL` for true intraday P&L** (`tools/ibkr.py`). The old
+  `day_pnl_pct` was `(net_liq - starting_nav)/starting_nav` —
+  since-inception, useless for the −3% daily-loss circuit breaker
+  because once you're up 5% lifetime the breaker would never fire even
+  if you lost 4% in one day. Now subscribed once per connect to
+  IB's account-level PnL stream (`_pnl: PnL`); `_daily_pnl_pct(net_liq)`
+  reads `dailyPnL/net_liq`. `get_account_summary` returns both
+  `day_pnl_pct` (true daily) and `inception_pnl_pct` (context). Circuit
+  breaker now uses the right number. `_PNL_INIT_WAIT` (default 2s) gives
+  the first-tick caller time to see a real value instead of NaN.
+- **`BRK.B` no longer floods the log with yfinance errors.** yfinance
+  uses dash-form class-share tickers (`BRK-B`), not the IB dot-form.
+  New helper `yf_symbol()` in `tools/market_data.py` translates at the
+  boundary; used by `get_quote`, `get_history`, and `tools/ibkr.py:_last_price`.
+  Symbol returned to the agent stays in IB form.
+- **Telegram push notifier** (`tools/telegram.py`). After every
+  scheduled / manual / failed tick, posts a message to a Telegram bot
+  with action+tickers, account snapshot (NAV/cash/day PnL), 1-line
+  summary, plain-Chinese explainer, and (room-permitting) the full
+  reasoning. Wired into `agent/daemon.py:_run_tick` on both success and
+  failure paths. Fire-and-forget: any failure inside the notifier is
+  logged but never propagates. Disabled when `TELEGRAM_BOT_TOKEN` or
+  `TELEGRAM_CHAT_ID` env vars are empty.
+- **Plain-Chinese explainer layer** (`tools/explainer.py`). Uses
+  `moonshot-v1-32k` (NOT `kimi-k2.6` — see gotcha #19) to translate the
+  full reasoning into 4-6 sentences a beginner investor can follow,
+  with a "what to watch next" line. One extra ~$0.001 LLM call per
+  tick. Returns `None` on any failure → Telegram message goes out
+  without the explainer section rather than not at all.
+- **Streamlit as a launchd service.** `deploy/com.you.llminvestor-ui.plist`
+  + `scripts/ui_{start,stop,status}.sh` mirror the daemon's plist
+  pattern. Auto-starts at login, KeepAlive resurrects on crash, logs to
+  `data/ui.{stdout,stderr}.log`. Headless mode on `127.0.0.1:8501`.
+  Needed `PYTHONPATH` in the plist's `EnvironmentVariables` — see
+  gotcha #20.
+- **Tailscale Funnel** exposes `127.0.0.1:8501` to an `https://xxx.ts.net`
+  URL accessible from the user's iPhone. Setup is one-time:
+  `tailscale serve --bg --https=443 http://localhost:8501` +
+  `tailscale funnel 443 on`. Config persists in `tailscaled`, not a
+  foreground process.
 
 ### Known gotchas / non-obvious decisions
 
@@ -391,15 +443,84 @@ long-running daemon owning the IB socket:
     `asyncio.run_coroutine_threadsafe`. `tools/journal.py` and
     `tools/market_data.py` need neither because each call opens its own
     `sqlite3.connect(...)` / HTTP session.
+19. **`kimi-k2.6` burns its whole `max_tokens` budget in hidden reasoning
+    blocks for simple translation tasks** and returns empty visible
+    content (`finish_reason=length`, `content=""`). Discovered when the
+    explainer kept returning None. For one-shot translation / summary
+    use `moonshot-v1-32k` (or any `moonshot-v1-*` model — they're not
+    thinking-mode models and emit answers directly). Override via
+    `EXPLAINER_MODEL` env var if needed.
+20. **launchd-spawned `streamlit` doesn't have CWD on `sys.path`** the
+    way a terminal-launched one does, even with `WorkingDirectory` set
+    in the plist. `from tools.ibkr import ...` raises
+    `ModuleNotFoundError: No module named 'tools'`. Fix: set
+    `PYTHONPATH=/...repo root...` in the plist's `EnvironmentVariables`.
+    `scripts/run_ui.sh` doesn't need this because something in the
+    interactive shell environment adds CWD implicitly.
+21. **`tailscale serve` / `tailscale funnel` are configuration commands,
+    not foreground processes.** They write to the system `tailscaled`
+    daemon and return immediately; Ctrl-C is fine, config persists
+    across reboot. Check with `tailscale serve status` /
+    `tailscale funnel status`. Funnel makes the URL **public-internet**
+    reachable (just not discoverable); for tailnet-only access, skip
+    `tailscale funnel ... on`.
+22. **`scripts/kill_all.sh` cannot kill the UI now that it's a launchd
+    service.** `pkill` kills the process, launchd resurrects it within
+    seconds. To actually stop Streamlit run `scripts/ui_stop.sh` first
+    (which `launchctl unload`s the plist). Same pattern as the trading
+    daemon since session 3.
+23. **Streamlit `--server.address=127.0.0.1`** in the UI plist binds
+    loopback only. The Tailscale Funnel terminates HTTPS on the Mac
+    and proxies to `localhost:8501`, so external reach goes through
+    Tailscale's auth, not Streamlit's (which has none). Do NOT change
+    this to `0.0.0.0` unless you also add auth.
+24. **Telegram bot won't message you unless you `/start` it first.**
+    `getUpdates` returns empty until then. Easy to miss: token is valid,
+    chat_id is correct, code is correct, you just never tapped Start in
+    Telegram.
 
-### To resume — next session
+## Phase 2 plan — closed learning loop
 
-- **Capture the first real fill.** First scheduled tick during regular
-  hours (09:35 ET) with `IBKR_READONLY=0` should produce an actual order in
-  the `orders` table and a corresponding `fills` row. Confirm via the UI
-  Orders/Fills tab and in TWS itself.
-- **Sleep prevention (§1.3):** install Amphetamine or use clamshell mode —
-  `caffeinate -i` keeps the system idle-awake but won't fight display sleep
-  on a closed lid alone.
-- Use IB's `reqPnL` for true intraday day-PnL instead of since-inception.
-- Cost/cache improvements (supplement §4) — not urgent at ~$0.10/tick.
+Phase 1 (operational + observable) is done. Phase 2 makes the agent
+*learn* from its own decisions instead of just emitting them. The
+mandate has always been pedagogical, but right now `write_decision` is
+fire-and-forget: the agent never sees how its theses played out.
+
+**Goal**: weekly (or on-demand) "review tick" that reads recent
+decisions + their realized outcomes and produces a structured
+"what I got right / what I got wrong / how my thinking should change"
+journal entry. This makes the system actually a learning system, not
+just a journaled trading system.
+
+Concrete subtasks (rough order):
+
+1. **decisions ↔ outcomes link** — schema change. For each decision
+   that resulted in an order, store the `ib_order_id` on the decision
+   row (or a join table). For HOLD decisions, no link needed but
+   record the position snapshot at that ts.
+2. **Outcome materializer** — script / scheduled tick that, for each
+   past decision older than N days, computes: realized P&L if the
+   position was closed, current unrealized P&L if held, whether the
+   stated invalidation condition fired, whether the price target was
+   hit.
+3. **`review_decisions` tool** — exposes outcomes to the agent so a
+   review-tick can read "your last 10 decisions and how they did."
+4. **Weekly review tick** — new schedule slot (e.g. Friday 16:00 ET)
+   that uses a different system prompt: read recent decisions +
+   outcomes, identify patterns, write a journal entry tagged
+   `action=REVIEW`. Telegram push will surface this as a weekly digest.
+5. **(Optional) review-tick UI tab** — chronological view of
+   `REVIEW`-action decisions for skim-reading.
+
+Out of scope for Phase 2 (defer):
+
+- Stop-loss / take-profit automation (Phase 3: risk during holding).
+- Sector exposure tracking + diversification rules (Phase 3).
+- Universe expansion / screener (Phase 4).
+- True backtest harness over historical data (Phase 4+).
+- Cost/cache optimizations from supplement §4 (still <$0.20/tick,
+  not urgent).
+
+Phase 2 is small in code but high-leverage for the project's stated
+purpose. Start with subtask 1 (schema) because everything else
+depends on it.
