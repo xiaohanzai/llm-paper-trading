@@ -31,6 +31,7 @@ os.environ["IBKR_CLIENT_ID"] = "11"  # re-assert after load_dotenv
 from agent.reconcile import reconcile_at_boot  # noqa: E402
 from agent.runner import build_agent, build_tick_inputs, step_once  # noqa: E402
 from tools.ibkr import _ib  # noqa: E402
+from tools.telegram import send_tick_summary  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -83,10 +84,14 @@ def _run_tick(agent, source: str) -> None:
                     "Tick exceeded %ss budget, abandoning tick_key=%s",
                     TICK_TIMEOUT_SECONDS, tick_key,
                 )
+                send_tick_summary(tick_key, source, ok=False,
+                                  err=f"tick exceeded {TICK_TIMEOUT_SECONDS}s budget")
                 return
         log.info("Tick done tick_key=%s", tick_key)
+        send_tick_summary(tick_key, source, ok=True)
     except Exception as e:
         log.exception("Tick failed tick_key=%s: %s", tick_key, e)
+        send_tick_summary(tick_key, source, ok=False, err=f"{type(e).__name__}: {e}")
 
 
 def _due_scheduled_slot(now_et: dt.datetime,
