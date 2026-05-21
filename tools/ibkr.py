@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import math
 import os
 import sqlite3
 import threading
@@ -20,7 +21,7 @@ from pathlib import Path
 
 import yfinance as yf
 from dotenv import load_dotenv
-from ib_async import IB, LimitOrder, MarketOrder, Stock
+from ib_async import IB, LimitOrder, MarketOrder, PnL, Stock
 from langchain_core.tools import tool
 
 from .guardrails import validate_order
@@ -34,6 +35,7 @@ _CLIENT_ID = int(os.environ.get("IBKR_CLIENT_ID", "13"))
 _READONLY = os.environ.get("IBKR_READONLY", "1") not in ("0", "false", "False", "")
 _FILL_TIMEOUT = float(os.environ.get("IBKR_FILL_TIMEOUT", "30"))
 _IB_CALL_TIMEOUT = float(os.environ.get("IBKR_CALL_TIMEOUT", "60"))
+_PNL_INIT_WAIT = float(os.environ.get("IBKR_PNL_INIT_WAIT", "2.0"))
 
 # All IB I/O runs on a single dedicated thread that owns its own asyncio
 # loop. ib_async registers the IB socket reader on whatever loop first calls
@@ -45,6 +47,10 @@ _IB_CALL_TIMEOUT = float(os.environ.get("IBKR_CALL_TIMEOUT", "60"))
 # loop affinity is what actually unblocks the parallel dispatch case.
 _ib = IB()
 _ib_lock = threading.RLock()
+# Set by _ensure_connected_async on first connect. ib_async fills the fields
+# asynchronously via pnlEvent; reads from other threads are atomic float
+# reads so no extra lock is needed.
+_pnl: PnL | None = None
 _ib_loop = asyncio.new_event_loop()
 _ib_thread = threading.Thread(
     target=lambda: (asyncio.set_event_loop(_ib_loop), _ib_loop.run_forever()),
@@ -62,8 +68,40 @@ def _run_on_ib(coro, timeout: float | None = None):
 
 
 async def _ensure_connected_async() -> None:
+    global _pnl
+    reconnected = False
     if not _ib.isConnected():
         await _ib.connectAsync(_HOST, _PORT, clientId=_CLIENT_ID, readonly=_READONLY)
+        _pnl = None
+        reconnected = True
+    if _pnl is None:
+        accts = _ib.managedAccounts()
+        if accts:
+            _pnl = _ib.reqPnL(accts[0])
+            # pnlEvent fires asynchronously; give it a moment so the first
+            # caller doesn't see NaN.
+            if reconnected and _PNL_INIT_WAIT > 0:
+                await asyncio.sleep(_PNL_INIT_WAIT)
+
+
+def _daily_pnl_dollars() -> float | None:
+    """IB's account-level daily PnL in dollars, or None if the subscription
+    hasn't received its first update yet (NaN sentinel)."""
+    if _pnl is None:
+        return None
+    val = _pnl.dailyPnL
+    if val is None or (isinstance(val, float) and math.isnan(val)):
+        return None
+    return float(val)
+
+
+def _daily_pnl_pct(net_liq: float) -> float | None:
+    """Daily PnL as a fraction of current NAV. None when IB hasn't reported
+    yet — callers fall back to 0.0 for the circuit-breaker check."""
+    dollars = _daily_pnl_dollars()
+    if dollars is None or not net_liq:
+        return None
+    return dollars / net_liq
 
 
 def _conn():
@@ -146,8 +184,11 @@ def _snapshot_to_db(con: sqlite3.Connection, av: dict[str, float],
     net_liq = av.get("NetLiquidation", 0.0)
     cash = av.get("TotalCashValue", 0.0)
     bp = av.get("BuyingPower", cash)
-    starting = _starting_nav(con, net_liq)
-    day_pnl = (net_liq - starting) / starting if starting else 0.0
+    _starting_nav(con, net_liq)  # seed inception row if empty
+    # day_pnl is now IB's true daily PnL (as a fraction of NAV), not
+    # since-inception. Falls back to 0.0 when the PnL subscription is still
+    # warming up so the journal column is never NULL.
+    day_pnl = _daily_pnl_pct(net_liq) or 0.0
     con.execute(
         "INSERT OR REPLACE INTO nav_snapshot(ts, net_liq, cash, buying_power,"
         " day_pnl, unrealized, realized_ytd) VALUES (?,?,?,?,?,?,?)",
@@ -163,7 +204,9 @@ def _snapshot_to_db(con: sqlite3.Connection, av: dict[str, float],
 
 @tool
 def get_account_summary() -> dict:
-    """Return cash, net liquidation value, buying power, and since-inception P&L pct."""
+    """Return cash, net liquidation value, buying power, IB's true daily P&L
+    (today only, the metric the circuit breaker uses), and since-inception
+    P&L for context."""
     with _ib_lock:
         try:
             av = _run_on_ib(_account_values_async())
@@ -173,12 +216,16 @@ def get_account_summary() -> dict:
         cash = av.get("TotalCashValue", 0.0)
         with _conn() as con:
             starting = _starting_nav(con, net_liq)
-        day_pnl = (net_liq - starting) / starting if starting else 0.0
+        inception_pnl = (net_liq - starting) / starting if starting else 0.0
+        daily_dollars = _daily_pnl_dollars()
+        daily_pct = _daily_pnl_pct(net_liq)
         return {
             "net_liq": round(net_liq, 2),
             "cash": round(cash, 2),
             "buying_power": round(av.get("BuyingPower", cash), 2),
-            "day_pnl_pct": round(day_pnl, 4),
+            "day_pnl_pct": round(daily_pct, 4) if daily_pct is not None else None,
+            "day_pnl_dollars": round(daily_dollars, 2) if daily_dollars is not None else None,
+            "inception_pnl_pct": round(inception_pnl, 4),
             "starting_nav": round(starting, 2),
         }
 
@@ -222,8 +269,11 @@ async def _place_order_async(symbol, side, quantity, order_type, limit_price):
     net_liq = av.get("NetLiquidation", 0.0)
     cash = av.get("TotalCashValue", 0.0)
     with _conn() as con:
-        starting = _starting_nav(con, net_liq)
-    day_pnl_pct = (net_liq - starting) / starting if starting else 0.0
+        _starting_nav(con, net_liq)  # seed inception row if empty
+    # Circuit breaker uses IB's true daily PnL. If the subscription hasn't
+    # populated yet (NaN), default to 0.0 — the position/order/cash caps
+    # still apply, but we don't trip the daily-loss kill on stale data.
+    day_pnl_pct = _daily_pnl_pct(net_liq) or 0.0
 
     positions = await _ib_positions_async()
     held_qty = 0
