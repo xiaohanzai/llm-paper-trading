@@ -6,6 +6,7 @@ import json
 import sqlite3
 from pathlib import Path
 
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 DB_PATH = Path(__file__).resolve().parents[1] / "data" / "trader.db"
@@ -22,12 +23,16 @@ def write_decision(
     skills_used: list[str],
     action: str,
     tickers: list[str],
-    tick_key: str = "oneshot",
+    config: RunnableConfig = None,
 ) -> dict:
     """Write the tick's decision to the journal. Call this at the end of every
     tick, including ticks where you do nothing.
 
     action in {'BUY','SELL','HOLD','REBALANCE','NOTHING'}."""
+    # tick_key is injected by the runtime via RunnableConfig.thread_id —
+    # the LLM never sets it, so journal rows stay attributable to the
+    # daemon/oneshot tick that produced them.
+    tick_key = (config or {}).get("configurable", {}).get("thread_id") or "unknown"
     ts = dt.datetime.utcnow().isoformat() + "Z"
     with _conn() as con:
         cur = con.execute(
