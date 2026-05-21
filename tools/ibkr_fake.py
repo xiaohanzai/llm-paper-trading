@@ -81,7 +81,8 @@ def _load_state() -> None:
 
 
 def _last_price(symbol: str) -> float:
-    fi = yf.Ticker(symbol).fast_info
+    from .market_data import yf_symbol
+    fi = yf.Ticker(yf_symbol(symbol)).fast_info
     return float(fi.get("lastPrice") or fi.get("previousClose") or 0.0)
 
 

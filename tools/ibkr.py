@@ -25,6 +25,7 @@ from ib_async import IB, LimitOrder, MarketOrder, PnL, Stock
 from langchain_core.tools import tool
 
 from .guardrails import validate_order
+from .market_data import yf_symbol
 
 load_dotenv()
 
@@ -137,7 +138,7 @@ def _last_price(symbol: str) -> float:
     """Reference price via yfinance — avoids IB market-data subscription
     coupling so the agent still gets sensible prices on paper accounts that
     only subscribe to the free bundle."""
-    fi = yf.Ticker(symbol).fast_info
+    fi = yf.Ticker(yf_symbol(symbol)).fast_info
     return float(fi.get("lastPrice") or fi.get("previousClose") or 0.0)
 
 

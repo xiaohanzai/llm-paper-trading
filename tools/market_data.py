@@ -20,6 +20,12 @@ FINNHUB_KEY = os.environ.get("FINNHUB_API_KEY", "")
 FRED_KEY = os.environ.get("FRED_API_KEY", "")
 
 
+def yf_symbol(symbol: str) -> str:
+    """Translate allowlist tickers (IB form, e.g. 'BRK.B') to yfinance's
+    class-share convention ('BRK-B'). Pass-through for everything else."""
+    return symbol.replace(".", "-") if "." in symbol else symbol
+
+
 def _safe_get(url: str, params: dict) -> tuple[dict | list | None, str | None]:
     """Return (json, None) on success, (None, error_msg) on failure."""
     try:
@@ -36,7 +42,7 @@ def _safe_get(url: str, params: dict) -> tuple[dict | list | None, str | None]:
 def get_quote(symbol: str) -> dict:
     """Latest quote via yfinance. Returns last price, previous close, and pct change."""
     try:
-        info = yf.Ticker(symbol).fast_info
+        info = yf.Ticker(yf_symbol(symbol)).fast_info
         last = float(info.get("lastPrice") or 0.0)
         prev = float(info.get("previousClose") or 0.0)
     except Exception as e:
@@ -57,7 +63,7 @@ def get_history(symbol: str, period: str = "6mo", interval: str = "1d") -> list[
     """OHLCV history. period e.g. '6mo','1y'; interval e.g. '1d','1h'.
     Returns a list of {date, open, high, low, close, volume}."""
     try:
-        df = yf.Ticker(symbol).history(period=period, interval=interval, auto_adjust=False)
+        df = yf.Ticker(yf_symbol(symbol)).history(period=period, interval=interval, auto_adjust=False)
     except Exception as e:
         return [{"error": f"{type(e).__name__}: {e}"}]
     if df.empty:
