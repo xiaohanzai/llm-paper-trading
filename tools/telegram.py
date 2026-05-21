@@ -127,8 +127,13 @@ def send_tick_summary(tick_key: str, source: str, ok: bool, err: str | None = No
 
     body = f"\n\n<b>Summary</b>\n{html.escape(summary)}"
 
-    # full_reasoning can be long — budget what's left after head/snap/body.
-    used = len(head) + len(snap) + len(body)
+    # Plain-Chinese explainer — costs one extra Kimi call, fails soft.
+    from tools.explainer import explain
+    plain = explain(action, tickers, summary, full)
+    plain_section = f"\n\n📖 <b>大白话</b>\n{html.escape(plain)}" if plain else ""
+
+    # full_reasoning can be long — budget what's left after head/snap/body/plain.
+    used = len(head) + len(snap) + len(body) + len(plain_section)
     room = _MAX_LEN - used - 60  # 60 for the "<b>Reasoning</b>\n<pre>...</pre>" wrap
     if full and room > 200:
         truncated = full[:room]
@@ -138,4 +143,4 @@ def send_tick_summary(tick_key: str, source: str, ok: bool, err: str | None = No
     else:
         reason = ""
 
-    _post(head + snap + body + reason)
+    _post(head + snap + body + plain_section + reason)
