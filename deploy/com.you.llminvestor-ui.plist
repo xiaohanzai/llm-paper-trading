@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Streamlit UI as a launchd service. Pairs with com.you.llminvestor.plist
+  (the trading daemon). Keeps Streamlit alive across logout / reboot so
+  the Tailscale Funnel URL always responds.
+
+  Load:    launchctl load  deploy/com.you.llminvestor-ui.plist
+  Unload:  launchctl unload deploy/com.you.llminvestor-ui.plist
+  Status:  launchctl list | grep llminvestor-ui
+
+  clientId=12 (UI lane) — see .env.example for the convention.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.you.llminvestor-ui</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading/.venv/bin/streamlit</string>
+        <string>run</string>
+        <string>ui/streamlit_app.py</string>
+        <string>--server.headless=true</string>
+        <string>--server.port=8501</string>
+        <string>--server.address=127.0.0.1</string>
+        <string>--browser.gatherUsageStats=false</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>IBKR_CLIENT_ID</key>
+        <string>12</string>
+        <!-- launchd-spawned streamlit doesn't get CWD on sys.path the way a
+             terminal-launched one does. Without this, `from tools.ibkr import ...`
+             in ui/streamlit_app.py raises ModuleNotFoundError. -->
+        <key>PYTHONPATH</key>
+        <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading/data/ui.stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading/data/ui.stderr.log</string>
+</dict>
+</plist>
