@@ -140,6 +140,95 @@ call — flip to `0` in `.env` AND uncheck Read-Only in TWS API settings when
 you actually want orders to fire. Restart any long-lived process after
 editing `.env`.
 
+## Sister project: multi-agent experiment (`experiment/`)
+
+A **separate** sub-project at `experiment/` (top-level, moved out of `docs/`
+in session 7). It exists because the prod bot (above) only ever holds MSFT
+with near-identical reasoning daily — the suspicion is the *valuation
+framework* (bond-yield gate) is too conservative, not that the market has no
+opportunities. So this runs **5 agents in parallel with different investment
+frameworks**, framework being the only variable, to see which deploys capital
+better. Design doc: `docs/trading experiment.pdf`.
+
+**Different stack from prod — do not confuse the two:**
+- **Simulated**, not IBKR. Independent JSON accounts (`experiment/accounts/`,
+  gitignored), **$10k each** (`INITIAL_CASH`, chosen to match the user's real
+  asset scale), yfinance close prices + 0.05% simulated slippage. **Fractional
+  shares allowed** (orders take float `shares`; the prompt tells agents to size
+  precisely) — this is what keeps the experiment clean at $10k, where whole
+  shares would make pricey names unbuyable and portfolios lumpy. Returns/Sharpe
+  are scale-invariant, so capital size doesn't bias the comparison. One IBKR
+  paper account can't be split into 5 NAV-tracked sub-portfolios, so the
+  experiment is a pure forward-test that never touches IB.
+- **Plain `ChatMoonshot`**, not DeepAgents. Same model as prod though —
+  **Kimi K2.6 for all 5 agents** (so the framework is the only variable;
+  Agent A is a deliberate replica of the prod bot). No tools, no skills — the
+  agent gets account + market data in the prompt and returns a `<decision>`
+  JSON.
+- **"Agent = config, not code":** each agent is one YAML in `experiment/agents/`
+  differing only in philosophy / universe filter / position limits. Adding an
+  agent = adding a YAML.
+
+The 5 agents:
+
+| YAML | 玩法 |
+|---|---|
+| `agent_a_baseline` | A 保守派 — buy only when earnings yield clears the 10Y; else hold cash. **Replica of the prod bot.** |
+| `agent_b_peg` | B 成长价值派 — PEG-based ("cheap relative to growth"); more willing to act than A. |
+| `agent_c_aggressive` | C 强制分散派 — top mega-caps, forced ≥5 names and ≥50% deployed; never sits in cash. |
+| `agent_d_momentum` | D 追涨动量派 — pure 6m/12m price momentum, top-10 equal-weight, ~95% invested, monthly rebalance. |
+| `agent_e_dividend` | E 股息派 — dividend yield > 10Y−1% AND ROE > 15%; dividends as a bond substitute. |
+
+**Hard risk caps live in `experiment/shared/risk_guard.py`** (independent of
+prod's guardrails): single position ≤20% NAV, single trade ≤20% NAV, ≥2%
+cash, long-only, no leverage. Per-agent YAML limits are tightened on top via
+`min()`.
+
+How to run (from `experiment/`, use the repo venv):
+```bash
+cd experiment
+../.venv/bin/python -m shared.init_accounts                 # one-time, seeds $1M each
+../.venv/bin/python -u -m shared.tick_runner --date $(date +%F)   # one daily tick, all 5
+../.venv/bin/python -m analysis.compare --since 2026-05-22  # comparison report
+```
+Use `python -u` — output is block-buffered otherwise and looks hung.
+`--agent <stem>` runs one; `--no-telegram` skips the push. Daily auto-run is
+wired via launchd (`deploy/com.you.experiment-agents.plist` +
+`scripts/experiment_{start,stop,status}.sh`), firing after US close on
+weekdays.
+
+After all 5 agents run, `shared/notify.py` sends **one combined Telegram
+digest** (reuses prod's `TELEGRAM_BOT_TOKEN`/`CHAT_ID`) written for a beginner:
+per-agent plain-Chinese 玩法 reminder + plain action + holdings + P&L + the
+agent's own one-line summary.
+
+Experiment-specific gotchas:
+- **k2.6 returns empty content** for this structured-JSON task (same root
+  cause as prod gotcha #19). `llm_agent._model_chain()` falls back
+  k2.6 → kimi-k2.5 → moonshot-v1-32k so no agent ever silently no-ops. On
+  empty content it skips straight to the next model (no same-model retry —
+  empty is behavioral, not transient, and a retry wastes minutes). The retry
+  (with a harder format nudge) is only for *parse* failures.
+- **Non-streaming + long k2.6 thinking = wedged SSL read.** k2.6 can think
+  for minutes; a non-streaming request behind Cloudflare gets idle-dropped and
+  the client's socket read blocks forever. Fix: `_build_model` sets
+  `streaming=True` (tokens keep flowing) + `request_timeout` (180s, override
+  `EXPERIMENT_LLM_TIMEOUT`). Without streaming a single agent hung 11+ min.
+- **`max_tokens=8000`, not higher.** Bumping to 12000 did NOT fix the empty
+  case (e still emptied) and only slowed the agents that succeed. 8000 is the
+  measured balance.
+- **Agents run in parallel** (`ThreadPoolExecutor` in `tick_runner.main`,
+  `EXPERIMENT_MAX_WORKERS` default = #agents). They're independent (separate
+  accounts/LLM calls, no shared mutable state), and k2.6 is I/O-bound so
+  threads give real parallelism — total wall time ≈ the slowest agent, not the
+  sum. Market data is **pre-warmed sequentially** (`_prewarm`) first so 5
+  threads don't stampede yfinance; `get_stock_snapshot`'s `lru_cache` then
+  serves them. Per-agent stdout interleaves during the parallel phase — normal.
+- **5bps slippage flips an exact-cap buy over the limit** (10.00% → 10.05% >
+  10%). `risk_guard._CAP_TOLERANCE` (0.5%) absorbs slippage + LLM rounding;
+  hard 20% cap is unaffected.
+- Day-1 NAV shows no daily P&L until there are ≥2 snapshots — expected.
+
 ## Current state (end of session 4)
 
 **Phase 1 done. Operational.** Daemon + scheduled ticks + launchd

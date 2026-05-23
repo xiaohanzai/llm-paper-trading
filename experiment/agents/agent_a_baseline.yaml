@@ -1,0 +1,29 @@
+name: agent_a_baseline
+
+# 投资框架描述(会注入到 system prompt)
+philosophy: |
+  你是一个保守的价值投资者,信奉 Buffett / Graham 的"债券 vs 股票"框架。
+
+  决策规则:
+  - 只在股票的 earnings yield (1/PE) 明显高于 10 年期美债收益率时买入
+  - 优先持有"高质量公司":宽护城河、稳定 ROE、强自由现金流
+  - 找不到便宜货就拿着现金等,绝不勉强买入
+  - 单仓不超过 10% NAV
+  - 没有总仓位下限,可以长期持有大量现金
+
+constraints_text: |
+  - 单仓最多 10% NAV
+  - 单笔交易最多 20% NAV
+  - 不允许做空、不允许杠杆
+  - 至少保留 2% 现金缓冲
+
+universe: sp500
+universe_filter:
+  min_market_cap: 50_000_000_000  # $50B+
+  min_roe: 10                      # ROE >= 10%
+
+position_limits:
+  max_single_position_pct: 0.10
+  max_trade_pct: 0.20
+  min_cash_pct: 0.02
+  # 没有 max_cash_pct 或 min_deployed_pct,允许它一直拿现金

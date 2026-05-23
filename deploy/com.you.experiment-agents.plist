@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Daily multi-agent EXPERIMENT tick (separate from the prod trading daemon).
+  Fires once per day at 16:45 LOCAL time; the wrapper skips non-trading days
+  and computes the ET trading date.
+
+  Load:    scripts/experiment_start.sh   (launchctl load)
+  Unload:  scripts/experiment_stop.sh    (launchctl unload)
+  Status:  scripts/experiment_status.sh
+
+  ASSUMES the Mac is on US Eastern time (so 16:45 local == 16:45 ET, ~45 min
+  after the 16:00 close). If you move the Mac to another timezone, change the
+  Hour/Minute below so it still fires after the US close. The wrapper always
+  passes the correct ET date regardless.
+
+  If the Mac is asleep at 16:45, launchd runs the missed job once on wake.
+  Not a long-running daemon — no KeepAlive; it runs, ticks, exits.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.you.experiment-agents</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading/scripts/experiment_tick.sh</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading</string>
+
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>16</integer>
+        <key>Minute</key>
+        <integer>45</integer>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading/data/experiment.stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading/data/experiment.stderr.log</string>
+</dict>
+</plist>

@@ -1,0 +1,5 @@
+anthropic>=0.40.0
+pyyaml>=6.0
+pandas>=2.0
+yfinance>=0.2.40
+matplotlib>=3.7  # 可选,用于画 NAV 曲线
