@@ -187,20 +187,28 @@ cash, long-only, no leverage. Per-agent YAML limits are tightened on top via
 How to run (from `experiment/`, use the repo venv):
 ```bash
 cd experiment
-../.venv/bin/python -m shared.init_accounts                 # one-time, seeds $1M each
+../.venv/bin/python -m shared.init_accounts                 # one-time, seeds $10k each
 ../.venv/bin/python -u -m shared.tick_runner --date $(date +%F)   # one daily tick, all 5
-../.venv/bin/python -m analysis.compare --since 2026-05-22  # comparison report
+../.venv/bin/python -m analysis.compare --since 2026-05-22 [--telegram]  # comparison report
 ```
 Use `python -u` — output is block-buffered otherwise and looks hung.
-`--agent <stem>` runs one; `--no-telegram` skips the push. Daily auto-run is
-wired via launchd (`deploy/com.you.experiment-agents.plist` +
-`scripts/experiment_{start,stop,status}.sh`), firing after US close on
-weekdays.
+`--agent <stem>` runs one; `--no-telegram` skips the push.
+
+**Two launchd jobs** (both local — cloud `/schedule` can't see the gitignored
+accounts data — managed together by `scripts/experiment_{start,stop,status}.sh`):
+- `com.you.experiment-agents` — daily tick at 16:45 ET on trading days
+  (`experiment_tick.sh`, NYSE-calendar guarded), → daily digest.
+- `com.you.experiment-compare` — monthly on the 1st at 17:00
+  (`experiment_compare.sh` → `analysis.compare --telegram`), → ranking digest.
+  Monthly because returns/Sharpe are noise until ~3 months of data
+  (`compare`'s annualized = `(1+r)^(365/days)` is absurd on few points); the
+  digest shows behavior cols (cash%/positions/trades) early and ranks by
+  cumulative return once ≥2 snapshots exist.
 
 After all 5 agents run, `shared/notify.py` sends **one combined Telegram
 digest** (reuses prod's `TELEGRAM_BOT_TOKEN`/`CHAT_ID`) written for a beginner:
 per-agent plain-Chinese 玩法 reminder + plain action + holdings + P&L + the
-agent's own one-line summary.
+agent's own one-line summary. `send_compare_digest` is the monthly variant.
 
 Experiment-specific gotchas:
 - **k2.6 returns empty content** for this structured-JSON task (same root

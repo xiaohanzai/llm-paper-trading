@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Monthly experiment comparison digest → Telegram. Fires on the 1st of each
+  month at 17:00 local. Reads the locally-accumulated experiment/accounts/
+  data (cloud /schedule can't — it's gitignored and there's no remote).
+
+  Loaded/unloaded together with the daily tick by
+  scripts/experiment_{start,stop,status}.sh.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.you.experiment-compare</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading/scripts/experiment_compare.sh</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading</string>
+
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Day</key>
+        <integer>1</integer>
+        <key>Hour</key>
+        <integer>17</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading/data/experiment-compare.stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading/data/experiment-compare.stderr.log</string>
+</dict>
+</plist>

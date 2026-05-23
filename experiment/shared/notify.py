@@ -19,11 +19,11 @@ import requests
 from dotenv import load_dotenv
 
 from .account import Account
-from .config import LOGS_DIR
+from .config import ACCOUNTS_DIR, LOGS_DIR
 
-# 复用主仓库根目录的 .env(实验在 docs/trading_experiment 下,往上三级)
+# 复用主仓库根目录的 .env(实验在 experiment/ 下,往上两级到仓库根)
 load_dotenv()
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(dotenv_path=_REPO_ROOT / ".env")
 
 _TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -161,3 +161,55 @@ def send_daily_digest(date: str, agent_names: list[str]) -> None:
         _post(build_digest(date, agent_names))
     except Exception as e:
         log.warning("digest 构建/发送失败: %s", e)
+
+
+def build_compare_digest(since: str) -> str:
+    """月度对比:按「自 since 以来的累计收益」给 5 个 agent 排名 + 行为列。
+    收益用 nav_history 首尾算;数据不足(<2 个快照)时只报行为,不假装有收益。
+    刻意不推 Sharpe/年化——前几个月样本太少,那俩数学上是噪音。"""
+    rows = []
+    for d in sorted(ACCOUNTS_DIR.iterdir()):
+        if not d.is_dir():
+            continue
+        try:
+            acc = Account.load(d.name)
+        except Exception:
+            continue
+        hist = [n for n in acc.nav_history if n.date >= since]
+        ret = (hist[-1].nav / hist[0].nav - 1) if len(hist) >= 2 and hist[0].nav else None
+        nav = acc.nav_history[-1].nav if acc.nav_history else acc.cash
+        cash_pct = (acc.cash / nav * 100) if nav else 0.0
+        rows.append((d.name, ret, nav, cash_pct, len(acc.positions), len(acc.orders)))
+
+    # 有收益的按收益降序,没收益的排末尾
+    rows.sort(key=lambda r: (r[1] is None, -(r[1] or 0.0)))
+    has_ret = any(r[1] is not None for r in rows)
+
+    lines = [
+        f"🏆 <b>实验对比 · 自 {html.escape(since)}</b>",
+        "5 个机器人(各管 1 万美元)谁更会投:",
+    ]
+    if not has_ret:
+        lines.append("\n⏳ 数据还太少(不足 2 个交易日),先只看部署/持仓,收益等攒够天数再比。")
+    for i, (name, ret, nav, cash_pct, npos, ntr) in enumerate(rows):
+        label = _LABELS.get(name, name)
+        medal = ["🥇", "🥈", "🥉"][i] if (has_ret and ret is not None and i < 3) else "▫️"
+        rstr = f"{ret * 100:+.2f}%" if ret is not None else "—"
+        lines.append(f"\n{medal} <b>{html.escape(label)}</b>  {rstr}")
+        lines.append(
+            f"   账户 ${nav:,.0f} · 现金 {cash_pct:.0f}% · 持仓 {npos} 只 · 累计交易 {ntr} 笔"
+        )
+    if has_ret:
+        lines.append("\n(只比累计收益;前 3 个月样本少,别太当真,看趋势)")
+    return "\n".join(lines)
+
+
+def send_compare_digest(since: str) -> None:
+    """月度对比推送。无 bot 配置时静默 no-op。"""
+    if not _enabled():
+        log.info("telegram 未配置,跳过对比")
+        return
+    try:
+        _post(build_compare_digest(since))
+    except Exception as e:
+        log.warning("compare digest 构建/发送失败: %s", e)

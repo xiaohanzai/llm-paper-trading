@@ -1,21 +1,27 @@
 #!/usr/bin/env bash
-# "Is the daily experiment scheduled, and what did it do last?"
+# "Are the experiment jobs scheduled, and what did they do last?"
 set -u
 cd "$(dirname "$0")/.."
 
-echo "--- launchctl ---"
-ENTRY=$(launchctl list | grep "experiment-agents" || true)
+echo "--- launchctl (PID '-' = 不在跑,日/月任务之间正常如此) ---"
+ENTRY=$(launchctl list | grep "com.you.experiment" || true)
 if [ -z "$ENTRY" ]; then
-    echo "  (not loaded — run scripts/experiment_start.sh to schedule it)"
+    echo "  (都没加载 — 跑 scripts/experiment_start.sh 调度)"
 else
-    echo "  $ENTRY"
-    echo "  cols: PID  LAST_EXIT_CODE  LABEL   (PID '-' = not running now, normal between daily ticks)"
+    echo "$ENTRY"
+    echo "  cols: PID  LAST_EXIT_CODE  LABEL"
 fi
 
 echo
-echo "--- last 15 lines of data/experiment.stdout.log ---"
-tail -15 data/experiment.stdout.log 2>/dev/null || echo "  (no log yet — hasn't run)"
+echo "--- 日 tick 最近 12 行 (data/experiment.stdout.log) ---"
+tail -12 data/experiment.stdout.log 2>/dev/null || echo "  (还没跑过)"
 
 echo
-echo "--- last 10 lines of data/experiment.stderr.log ---"
-tail -10 data/experiment.stderr.log 2>/dev/null || echo "  (no stderr log yet)"
+echo "--- 月 compare 最近 8 行 (data/experiment-compare.stdout.log) ---"
+tail -8 data/experiment-compare.stdout.log 2>/dev/null || echo "  (还没跑过)"
+
+echo
+echo "--- stderr 速查 ---"
+for f in data/experiment.stderr.log data/experiment-compare.stderr.log; do
+    [ -s "$f" ] && { echo "  $f:"; tail -4 "$f"; } || echo "  $f: (空)"
+done

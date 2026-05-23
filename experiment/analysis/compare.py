@@ -63,6 +63,7 @@ def compute_metrics(account: Account, since: str) -> dict:
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--since", required=True, help="YYYY-MM-DD")
+    p.add_argument("--telegram", action="store_true", help="把对比表推到 Telegram")
     args = p.parse_args()
 
     rows = []
@@ -84,6 +85,11 @@ def main():
     stamp = datetime.utcnow().strftime("%Y%m%d_%H%M")
     df.to_csv(out_dir / f"comparison_{stamp}.csv")
     print(f"\n已写入 logs/compare/comparison_{stamp}.csv")
+
+    if args.telegram:
+        from shared.notify import send_compare_digest
+        send_compare_digest(args.since)
+        print("已推送对比到 Telegram")
 
     # NAV 曲线图(可选)
     try:

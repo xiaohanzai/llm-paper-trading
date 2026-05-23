@@ -22,7 +22,7 @@ from .risk_guard import ProposedOrder
 # KIMI_API_KEY 放在主仓库根目录的 .env。我们从 docs/trading_experiment 跑,
 # 所以往上三级找到仓库根的 .env(找不到也无妨,环境变量已设的情况)。
 load_dotenv()  # CWD 下的 .env(如果有)
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ROOT = Path(__file__).resolve().parents[2]  # experiment/shared -> 仓库根
 load_dotenv(dotenv_path=_REPO_ROOT / ".env")
 
 
