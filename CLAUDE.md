@@ -205,6 +205,23 @@ accounts data — managed together by `scripts/experiment_{start,stop,status}.sh
   digest shows behavior cols (cash%/positions/trades) early and ranks by
   cumulative return once ≥2 snapshots exist.
 
+**Runtime location: `~/paper_trading`, NOT this Dropbox copy.** launchd-spawned
+processes cannot exec/getcwd/read anything under `~/Library/CloudStorage/...`
+(Dropbox File Provider denies background procs → `exit 126, Operation not
+permitted`). `~/Documents` is a symlink INTO the same CloudStorage domain so it
+doesn't escape it either. Both experiment launchd jobs therefore load from
+`~/paper_trading/deploy/`, where `~/paper_trading` is a real local copy
+(rsync'd working tree + `uv sync` venv + git remote `dropbox` → this CloudStorage
+repo). **Experiment accounts data and logs accumulate at `~/paper_trading/...`,
+NOT here.** Edit code in this Dropbox copy, commit, then sync to local with
+`cd ~/paper_trading && git pull dropbox develop`. Run `analysis.compare` from
+`~/paper_trading` (that's where the data lives). The
+`experiment_tick.sh`/`experiment_compare.sh` scripts are self-locating
+(`REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)`) so whichever copy
+invokes them uses its own venv. Prod IBKR daemon is unaffected — it's a
+long-running process started from an FDA-equipped Terminal that's been alive
+since, so it still accesses CloudStorage fine.
+
 After all 5 agents run, `shared/notify.py` sends **one combined Telegram
 digest** (reuses prod's `TELEGRAM_BOT_TOKEN`/`CHAT_ID`) written for a beginner:
 per-agent plain-Chinese 玩法 reminder + plain action + holdings + P&L + the

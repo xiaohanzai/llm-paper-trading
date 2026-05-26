@@ -8,7 +8,10 @@
 #   day it exits 0 without running, so launchd doesn't treat it as a failure.
 set -euo pipefail
 
-REPO="/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading"
+# Self-locating: use whichever repo copy this script lives in. launchd points
+# at the non-CloudStorage copy (~/Documents) because it can't exec/getcwd files
+# under ~/Library/CloudStorage/Dropbox (File Provider denies background procs).
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PY="$REPO/.venv/bin/python"
 cd "$REPO/experiment"
 

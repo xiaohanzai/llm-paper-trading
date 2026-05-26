@@ -5,7 +5,9 @@
 # table to Telegram. Reads the locally-accumulated experiment/accounts/ data.
 set -euo pipefail
 
-REPO="/Users/xiaohan/Library/CloudStorage/Dropbox/Mac/Documents/fun_projects/paper_trading"
+# Self-locating: use whichever repo copy this script lives in. See
+# experiment_tick.sh for why launchd runs the ~/Documents copy, not Dropbox.
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PY="$REPO/.venv/bin/python"
 cd "$REPO/experiment"
 
